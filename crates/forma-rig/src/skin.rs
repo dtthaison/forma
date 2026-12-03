@@ -100,17 +100,17 @@ fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
 pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions) -> Result<SkinWeights, String> {
     let nv = mesh.verts.len();
     let nb = skel.bones.len();
-    if nb == 0 {
-        return Ok(SkinWeights { joints: vec![[0; 4]; nv], weights: vec![[1.0, 0.0, 0.0, 0.0]; nv] });
-    }
-    if nb > MAX_BONES {
-        return Err(format!("skeleton has {nb} bones; skinning supports at most {MAX_BONES}"));
-    }
     if nv == 0 {
         return Err("cannot compute skin weights for a mesh with no vertices".into());
     }
     if mesh.verts.iter().any(|v| !v.is_finite()) {
         return Err("cannot compute skin weights: the mesh has non-finite vertex positions".into());
+    }
+    if nb == 0 {
+        return Ok(SkinWeights { joints: vec![[0; 4]; nv], weights: vec![[1.0, 0.0, 0.0, 0.0]; nv] });
+    }
+    if nb > MAX_BONES {
+        return Err(format!("skeleton has {nb} bones; skinning supports at most {MAX_BONES}"));
     }
     if nv.saturating_mul(nb) > MAX_SKIN_WORK {
         return Err(format!(

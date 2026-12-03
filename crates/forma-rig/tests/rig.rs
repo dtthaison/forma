@@ -610,6 +610,9 @@ fn empty_or_broken_meshes_are_errors_not_panics() {
     let mut nan = PolyMesh::new();
     nan.verts = vec![Vec3::new(f64::NAN, 0.0, 0.0), Vec3::ZERO];
     assert!(compute_weights(&nan, &skel).unwrap_err().contains("non-finite"));
+    // The mesh checks also apply with an empty skeleton.
+    assert!(compute_weights(&PolyMesh::new(), &Skeleton::new()).unwrap_err().contains("no vertices"));
+    assert!(compute_weights(&nan, &Skeleton::new()).unwrap_err().contains("non-finite"));
     // Nothing to bind to: an empty skeleton still gives well-formed (all root) weights, which the glTF
     // writer then refuses.
     let ok = compute_weights(&sample::biped_mesh(0.05).unwrap(), &Skeleton::new()).unwrap();
