@@ -5,7 +5,7 @@
 //! deterministic (no hash iteration, no randomness, no I/O).
 
 use crate::math::{Aabb, Vec3};
-use crate::mesh::PolyMesh;
+use crate::mesh::{Material, PolyMesh};
 use smallvec::smallvec;
 
 type Mat3 = [[f64; 3]; 3];
@@ -24,6 +24,12 @@ pub enum SdfNode {
     /// Polyline whose radius tapers linearly by arc length from `r0` to `r1`.
     /// `t[i]` is the normalized arc-length parameter (0..1) of `pts[i]`.
     Limb { pts: Vec<Vec3>, t: Vec<f64>, r0: f64, r1: f64 },
+    /// Polygon in the local XY plane (any winding), extruded symmetrically along local Z
+    /// (`half` = half the thickness) with the edges rounded by `round` (`round <= half`).
+    Slab { pts: Vec<(f64, f64)>, half: f64, round: f64 },
+    /// Assigns `mat` to every leaf beneath `child` (overrides inner paints). Does not change the
+    /// distance field. `slot` is the material index, filled in by `mesh_sdf`.
+    Paint { child: Box<SdfNode>, mat: Material, slot: u16 },
     Union { a: Box<SdfNode>, b: Box<SdfNode>, k: f64 },
     Subtract { a: Box<SdfNode>, b: Box<SdfNode>, k: f64 },
     Intersect { a: Box<SdfNode>, b: Box<SdfNode>, k: f64 },
@@ -195,6 +201,18 @@ impl SdfNode {
         SdfNode::Limb { pts, t, r0, r1 }
     }
 
+    /// Polygon extruded along local Z. `thickness` is the full thickness; `round` is clamped to
+    /// half of it. Needs at least 3 points.
+    pub fn slab(pts: Vec<(f64, f64)>, thickness: f64, round: f64) -> Self {
+        let half = (thickness * 0.5).max(1e-9);
+        SdfNode::Slab { pts, half, round: round.max(0.0).min(half) }
+    }
+
+    /// Give every leaf of this shape the material `mat` (replaces materials set deeper down).
+    pub fn paint(self, mat: Material) -> Self {
+        SdfNode::Paint { child: Box::new(self), mat, slot: 0 }
+    }
+
     // ---------- combinators ----------
 
     pub fn union(self, other: SdfNode, k: f64) -> Self {
@@ -289,6 +307,13 @@ impl SdfNode {
                 }
                 best
             }
+            SdfNode::Slab { pts, half, round } => {
+                let d2 = polygon_dist(pts, p.x, p.y);
+                let wx = d2 + round;
+                let wz = p.z.abs() - (half - round);
+                wx.max(wz).min(0.0) + wx.max(0.0).hypot(wz.max(0.0)) - round
+            }
+            SdfNode::Paint { child, .. } => child.eval(p),
             SdfNode::Union { a, b, k } => smin(a.eval(p), b.eval(p), *k),
             SdfNode::Subtract { a, b, k } => smax(a.eval(p), -b.eval(p), *k),
             SdfNode::Intersect { a, b, k } => smax(a.eval(p), b.eval(p), *k),
@@ -323,6 +348,18 @@ impl SdfNode {
                 }
                 pad_box(bb, r0.max(*r1))
             }
+            SdfNode::Slab { pts, half, .. } => {
+                let mut bb = Aabb::empty();
+                for &(u, v) in pts {
+                    bb.include(Vec3::new(u, v, -*half));
+                    bb.include(Vec3::new(u, v, *half));
+                }
+                if !bb.is_valid() {
+                    return Aabb { min: Vec3::ZERO, max: Vec3::ZERO };
+                }
+                bb
+            }
+            SdfNode::Paint { child, .. } => child.bounds(),
             SdfNode::Union { a, b, k } => {
                 let ba = a.bounds();
                 let bb = b.bounds();
@@ -349,6 +386,97 @@ impl SdfNode {
             }
         }
     }
+
+    // ---------- materials ----------
+
+    /// Register every reachable `Paint` material in `table` (deduplicated) and store its slot.
+    fn collect_materials(&mut self, table: &mut Vec<Material>) {
+        match self {
+            SdfNode::Paint { mat, slot, .. } => {
+                let idx = match table.iter().position(|m| m == mat) {
+                    Some(i) => i,
+                    None => {
+                        table.push(mat.clone());
+                        table.len() - 1
+                    }
+                };
+                *slot = idx as u16;
+            }
+            SdfNode::Union { a, b, .. } | SdfNode::Subtract { a, b, .. } | SdfNode::Intersect { a, b, .. } => {
+                a.collect_materials(table);
+                b.collect_materials(table);
+            }
+            SdfNode::Mirror { child, .. } | SdfNode::Transform { child, .. } => child.collect_materials(table),
+            _ => {}
+        }
+    }
+
+    /// Material slot of the leaf that defines the surface at `p` (call with a point on the surface):
+    /// union/blend -> the operand with the smaller distance; intersect -> the larger distance;
+    /// carve -> the carving shape's material if it has one and it is the one cutting here, else the base's.
+    /// `None` when the winning leaf is unpainted. Only valid after `collect_materials`.
+    fn slot_at(&self, p: Vec3) -> Option<u16> {
+        match self {
+            SdfNode::Paint { slot, .. } => Some(*slot),
+            SdfNode::Union { a, b, .. } => {
+                if a.eval(p) <= b.eval(p) {
+                    a.slot_at(p)
+                } else {
+                    b.slot_at(p)
+                }
+            }
+            SdfNode::Intersect { a, b, .. } => {
+                if a.eval(p) >= b.eval(p) {
+                    a.slot_at(p)
+                } else {
+                    b.slot_at(p)
+                }
+            }
+            SdfNode::Subtract { a, b, .. } => {
+                if -b.eval(p) > a.eval(p) {
+                    b.slot_at(p).or_else(|| a.slot_at(p))
+                } else {
+                    a.slot_at(p)
+                }
+            }
+            SdfNode::Mirror { axis, child } => {
+                let v = axis_get(p, *axis).abs();
+                child.slot_at(axis_set(p, *axis, v))
+            }
+            SdfNode::Transform { child, rot, t, scale } => child.slot_at(mat_t_vec(rot, (p - *t) / *scale)),
+            _ => None,
+        }
+    }
+}
+
+/// Signed distance to a 2D polygon (negative inside, even-odd rule, any winding).
+pub fn polygon_dist(pts: &[(f64, f64)], px: f64, py: f64) -> f64 {
+    let n = pts.len();
+    if n == 0 {
+        return 1e9;
+    }
+    let mut d = (px - pts[0].0).powi(2) + (py - pts[0].1).powi(2);
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        let (ex, ey) = (xj - xi, yj - yi);
+        let (wx, wy) = (px - xi, py - yi);
+        let l2 = ex * ex + ey * ey;
+        let t = if l2 > 1e-18 { ((wx * ex + wy * ey) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let (bx, by) = (wx - ex * t, wy - ey * t);
+        d = d.min(bx * bx + by * by);
+        if (py >= yi) != (py >= yj) && (px < xi + ex * (py - yi) / ey) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    if inside {
+        -d.sqrt()
+    } else {
+        d.sqrt()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -367,6 +495,10 @@ const CUBE_EDGES: [(usize, usize); 12] = [
 /// `voxel_size <= 0` selects `max_axis / 64`. The size is clamped so the grid has between 8 and
 /// ~150 cells along its longest axis.
 pub fn mesh_sdf(node: &SdfNode, voxel_size: f64, op_id: u32) -> Result<PolyMesh, String> {
+    let mut painted = node.clone();
+    let mut table: Vec<Material> = Vec::new();
+    painted.collect_materials(&mut table);
+    let node = &painted;
     let bb = node.bounds();
     if !bb.is_valid() || !bb.min.is_finite() || !bb.max.is_finite() {
         return Err("sdf: shape has invalid bounds".into());
@@ -604,6 +736,28 @@ pub fn mesh_sdf(node: &SdfNode, voxel_size: f64, op_id: u32) -> Result<PolyMesh,
         return Err("sdf: shape has no surface".into());
     }
     out.ensure_outward_winding();
+    if !table.is_empty() {
+        // Each face takes the material of the leaf that wins at its centroid; unpainted leaves use the default.
+        let slots: Vec<Option<u16>> = out
+            .faces
+            .iter()
+            .map(|f| {
+                let mut c = Vec3::ZERO;
+                for &v in f.verts.iter() {
+                    c += out.verts[v];
+                }
+                node.slot_at(c / f.verts.len() as f64)
+            })
+            .collect();
+        if slots.iter().any(|s| s.is_none()) {
+            table.push(Material::default());
+        }
+        let default_slot = (table.len() - 1) as u16;
+        for (f, s) in out.faces.iter_mut().zip(slots) {
+            f.mat_id = s.unwrap_or(default_slot);
+        }
+        out.materials = table;
+    }
     Ok(out)
 }
 

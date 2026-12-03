@@ -82,7 +82,7 @@ Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
 - `bevel(edges, w, segs=1)` (vertical|top_rim|bottom_rim|outer_rim|sharp|all) | `extrude(faces, d)` | `inset(faces, amt, depth=0)`
 - `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(sx,sy,sz)` | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
 - `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
-Organic (SDF, smooth watertight creatures): `ball(r)` `ellipsoid(rx,ry,rz)` `capsule(a,b,r)` `rcone(a,b,ra,rb)` `rbox(w,d,h,round)` `limb(pts|bezier,r0,r1)` (+`at=`)
+Organic (SDF, smooth watertight creatures): `ball(r)` `ellipsoid(rx,ry,rz)` `capsule(a,b,r)` `rcone(a,b,ra,rb)` `rbox(w,d,h,round)` `limb(pts|bezier,r0,r1)` `slab(pts2d,thickness,round)` (+`at=` `rot=` `color=(r,g,b)`) | paint: `| paint((r,g,b))`
 - `blend(o,k=0.1)` | `carve(o,k=0.05)` | `overlap(o,k)` | `mirror(x)` (build the +x side) | `move`/`rot`/`scale` (uniform) | `mesh(voxel=0)` (auto when used as a part)
 More: `inspect(topic="deform|curves|uv|remesh|scene|organic")`"#;
 
@@ -121,11 +121,12 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         ),
         "organic" | "sdf" | "character" => Ok(
             "Forma-Pipe // Organic shapes (SDF) for characters & creatures:\n\
-             - Shapes (Z-up m, optional `at=(x,y,z)`, `rot=(rx,ry,rz)`): `ball(r)` | `ellipsoid(rx,ry,rz)` | `capsule((x,y,z),(x,y,z),r)` | `rcone(a,b,ra,rb)` (tapered capsule) | `rbox(w,d,h,round)` | `limb(points_or_bezier, r0, r1)` (radius tapers along the polyline)\n\
+             - Shapes (Z-up m, optional `at=(x,y,z)`, `rot=(rx,ry,rz)`): `ball(r)` | `ellipsoid(rx,ry,rz)` | `capsule((x,y,z),(x,y,z),r)` | `rcone(a,b,ra,rb)` (tapered capsule) | `rbox(w,d,h,round)` | `limb(points_or_bezier, r0, r1)` (radius tapers along the polyline) | `slab([(u,v),...], thickness, round=0)` (2D polygon in the local XY plane extruded along Z with rounded edges: wing membranes, fins, ears, frills; give concave notches for scalloped edges, or `carve(ball(..))` them)\n\
+             - Colour: any shape takes `color=(r,g,b)` (0..1 or \"#rrggbb\", plus `name=`, `metallic=`, `roughness=`); `sdf | paint((r,g,b))` or `paint(\"name\", color=(..), metallic=, roughness=)` assigns a material to every leaf below it (an outer paint overrides inner ones). At meshing each face gets the material of the leaf that defines the surface there: blend/union -> the nearest operand, carve -> the cutter's material if it has one (eye sockets), else the base's; unpainted leaves use the default material when others are painted. Materials survive smooth, decimate (colour seams are pinned) and .glb/.obj/.3mf export (one glTF primitive per material)\n\
              - Combine: `a | blend(b, k=0.1)` smooth union | `carve(b, k=0.05)` smooth subtract (eyes, nostrils) | `overlap(b, k)` smooth intersect; `blend(a, b, k=)` also works\n\
              - Place: `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(s)` uniform | `mirror(x)` keeps the x>=0 half and reflects it (build one side only)\n\
              - `mesh(voxel=0)` -> watertight quad mesh (default voxel = size/64; 0.005-0.01 for fine detail, grid capped at ~150 cells); an SDF assigned to a name that is never used again becomes a part automatically, and any mesh op (decimate, mat, smooth, cut...) meshes it first\n\
-             - Tips: k about 0.05-0.3 of the part size; finish with `| mesh(voxel=0.01) | decimate(0.5) | align_z0()` for a game-ready, ground-sitting mesh"
+             - Tips: k about 0.05-0.3 of the part size; finish with `| mesh(voxel=0.01) | decimate(0.5) | align_z0()` for a game-ready, ground-sitting mesh; for a ~4k-triangle game asset use `| mesh(voxel=0.008) | decimate(faces=4000) | smooth(40)` (watertight, NM=0, colours kept); keep thin slabs >= 2-3 voxels thick"
         ),
         other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, organic)")),
     }

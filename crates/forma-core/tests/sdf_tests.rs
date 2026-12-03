@@ -175,3 +175,174 @@ fn stress_random_blends_are_watertight() {
         }
     }
 }
+
+// ---------- materials (paint) ----------
+
+fn mat(name: &str, rgb: [f32; 3]) -> forma_core::Material {
+    forma_core::Material { name: name.into(), color: [rgb[0], rgb[1], rgb[2], 1.0], metallic: 0.0, roughness: 0.6 }
+}
+
+fn face_centroid(m: &PolyMesh, fi: usize) -> Vec3 {
+    let f = &m.faces[fi];
+    let mut c = Vec3::ZERO;
+    for &v in f.verts.iter() {
+        c += m.verts[v];
+    }
+    c / f.verts.len() as f64
+}
+
+#[test]
+fn blended_balls_split_materials_at_the_midplane() {
+    let a = SdfNode::ball(Vec3::new(-0.3, 0.0, 0.0), 0.3).paint(mat("red", [0.9, 0.1, 0.1]));
+    let b = SdfNode::ball(Vec3::new(0.3, 0.0, 0.0), 0.3).paint(mat("blue", [0.1, 0.2, 0.9]));
+    let m = mesh_sdf(&a.union(b, 0.1), 0.02, 1).unwrap();
+    check_closed(&m, "two painted balls");
+    assert_eq!(m.materials.len(), 2, "{:?}", m.materials.iter().map(|x| &x.name).collect::<Vec<_>>());
+    let red = m.materials.iter().position(|x| x.name == "red").unwrap() as u16;
+    let blue = m.materials.iter().position(|x| x.name == "blue").unwrap() as u16;
+    let (mut nr, mut nb) = (0, 0);
+    for fi in 0..m.faces.len() {
+        let x = face_centroid(&m, fi).x;
+        let id = m.faces[fi].mat_id;
+        if x < -0.03 {
+            assert_eq!(id, red, "face at x={x} should be red");
+            nr += 1;
+        } else if x > 0.03 {
+            assert_eq!(id, blue, "face at x={x} should be blue");
+            nb += 1;
+        }
+    }
+    assert!(nr > 100 && nb > 100, "red={nr} blue={nb}");
+}
+
+#[test]
+fn unpainted_shape_has_no_materials_and_partial_paint_gets_default() {
+    let plain = mesh_sdf(&SdfNode::ball(Vec3::ZERO, 0.4), 0.05, 1).unwrap();
+    assert!(plain.materials.is_empty());
+    let a = SdfNode::ball(Vec3::new(-0.3, 0.0, 0.0), 0.3).paint(mat("red", [0.9, 0.1, 0.1]));
+    let b = SdfNode::ball(Vec3::new(0.3, 0.0, 0.0), 0.3);
+    let m = mesh_sdf(&a.union(b, 0.0), 0.03, 1).unwrap();
+    assert_eq!(m.materials.len(), 2);
+    assert_eq!(m.materials[1], forma_core::Material::default());
+    assert!(m.faces.iter().any(|f| f.mat_id == 1) && m.faces.iter().any(|f| f.mat_id == 0));
+}
+
+#[test]
+fn outer_paint_overrides_inner_paint() {
+    let a = SdfNode::ball(Vec3::new(-0.3, 0.0, 0.0), 0.3).paint(mat("red", [0.9, 0.1, 0.1]));
+    let b = SdfNode::ball(Vec3::new(0.3, 0.0, 0.0), 0.3).paint(mat("blue", [0.1, 0.2, 0.9]));
+    let m = mesh_sdf(&a.union(b, 0.1).paint(mat("green", [0.1, 0.8, 0.2])), 0.03, 1).unwrap();
+    assert_eq!(m.materials.len(), 1);
+    assert_eq!(m.materials[0].name, "green");
+}
+
+#[test]
+fn carve_surface_takes_the_cutter_material_when_it_has_one() {
+    let base = SdfNode::ball(Vec3::ZERO, 0.5).paint(mat("red", [0.9, 0.1, 0.1]));
+    let cutter = SdfNode::ball(Vec3::new(0.5, 0.0, 0.0), 0.25);
+    // Unpainted cutter: everything stays the base colour.
+    let m0 = mesh_sdf(&base.clone().subtract(cutter.clone(), 0.0), 0.02, 1).unwrap();
+    check_closed(&m0, "carve unpainted");
+    assert!(m0.faces.iter().all(|f| f.mat_id == 0));
+    assert_eq!(m0.materials.len(), 1);
+    // Painted cutter: the dent is blue, the outside stays red.
+    let m1 = mesh_sdf(&base.subtract(cutter.paint(mat("blue", [0.1, 0.2, 0.9])), 0.0), 0.02, 1).unwrap();
+    check_closed(&m1, "carve painted");
+    let blue = m1.materials.iter().position(|x| x.name == "blue").unwrap() as u16;
+    let mut dent = 0;
+    for fi in 0..m1.faces.len() {
+        let c = face_centroid(&m1, fi);
+        let in_cutter = (c - Vec3::new(0.5, 0.0, 0.0)).len() < 0.25 + 0.02;
+        if in_cutter && c.len() < 0.47 {
+            assert_eq!(m1.faces[fi].mat_id, blue, "dent face at {c:?}");
+            dent += 1;
+        } else if c.x < 0.0 {
+            assert_ne!(m1.faces[fi].mat_id, blue, "far face at {c:?}");
+        }
+    }
+    assert!(dent > 20, "dent faces: {dent}");
+}
+
+// ---------- slab ----------
+
+#[test]
+fn slab_distance_inside_outside() {
+    let sq = vec![(0.0, 0.0), (1.0, 0.0), (1.0, 0.5), (0.0, 0.5)];
+    let s = SdfNode::slab(sq.clone(), 0.2, 0.0);
+    assert!(s.eval(Vec3::new(0.5, 0.25, 0.0)) < 0.0);
+    // Centre of a 0.2 thick slab is 0.1 from both faces (and 0.25 from the nearest side edge).
+    assert!((s.eval(Vec3::new(0.5, 0.25, 0.0)) + 0.1).abs() < 1e-9);
+    assert!((s.eval(Vec3::new(0.5, 0.25, 0.3)) - 0.2).abs() < 1e-9);
+    assert!((s.eval(Vec3::new(1.4, 0.25, 0.0)) - 0.4).abs() < 1e-9);
+    assert!((s.eval(Vec3::new(0.5, -0.3, 0.0)) - 0.3).abs() < 1e-9);
+    // Diagonal outside a corner: distance to the corner point.
+    let d = s.eval(Vec3::new(1.3, 0.9, 0.0));
+    assert!((d - (0.3f64 * 0.3 + 0.4 * 0.4).sqrt()).abs() < 1e-9, "{d}");
+    // Winding does not matter.
+    let rev: Vec<_> = sq.iter().rev().cloned().collect();
+    let sr = SdfNode::slab(rev, 0.2, 0.0);
+    assert!(sr.eval(Vec3::new(0.5, 0.25, 0.0)) < 0.0 && sr.eval(Vec3::new(2.0, 0.0, 0.0)) > 0.0);
+    // Concave polygon (L shape): the notch is outside.
+    let l = SdfNode::slab(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 0.4), (0.4, 0.4), (0.4, 1.0), (0.0, 1.0)], 0.1, 0.0);
+    assert!(l.eval(Vec3::new(0.2, 0.8, 0.0)) < 0.0);
+    assert!(l.eval(Vec3::new(0.8, 0.8, 0.0)) > 0.0);
+    // Bounds cover the polygon and the thickness.
+    let bb = s.bounds();
+    assert!(bb.min.x <= 0.0 && bb.max.x >= 1.0 && bb.min.z <= -0.1 && bb.max.z >= 0.1);
+}
+
+#[test]
+fn slab_rounding_shrinks_the_corners_not_the_outline() {
+    let sq = vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let sharp = SdfNode::slab(sq.clone(), 0.2, 0.0);
+    let round = SdfNode::slab(sq, 0.2, 0.08);
+    // On the mid-plane of a flat side both reach the same outline.
+    assert!((sharp.eval(Vec3::new(1.2, 0.5, 0.0)) - round.eval(Vec3::new(1.2, 0.5, 0.0))).abs() < 1e-9);
+    // At the top rim corner the rounded slab is further away.
+    let p = Vec3::new(1.0, 0.5, 0.1);
+    assert!(round.eval(p) > sharp.eval(p) + 0.01);
+}
+
+#[test]
+fn slab_meshes_watertight_with_thin_walls() {
+    let tri = vec![(0.0, 0.0), (0.8, 0.1), (0.3, 0.7)];
+    let s = SdfNode::slab(tri, 0.06, 0.02);
+    let m = mesh_sdf(&s, 0.015, 1).unwrap();
+    let inv = check_closed(&m, "slab");
+    assert_eq!(inv.components, 1);
+    assert_eq!(inv.genus, 0);
+    // Volume ~ area * thickness (area of the triangle = 0.5 * |(0.8,0.1) x (0.3,0.7)| = 0.265).
+    let exact = 0.265 * 0.06;
+    assert!((inv.volume - exact).abs() / exact < 0.2, "{} vs {exact}", inv.volume);
+    // Transforms compose with paint.
+    let moved = SdfNode::slab(vec![(0.0, 0.0), (0.5, 0.0), (0.0, 0.5)], 0.05, 0.0)
+        .paint(mat("s", [1.0, 0.0, 0.0]))
+        .rotate_deg(90.0, 0.0, 0.0)
+        .translate(Vec3::new(1.0, 0.0, 0.0));
+    check_closed(&mesh_sdf(&moved, 0.012, 1).unwrap(), "painted rotated slab");
+}
+
+#[test]
+fn decimate_keeps_watertight_and_material_seam() {
+    let a = SdfNode::ball(Vec3::new(-0.3, 0.0, 0.0), 0.3).paint(mat("red", [0.9, 0.1, 0.1]));
+    let b = SdfNode::ball(Vec3::new(0.3, 0.0, 0.0), 0.3).paint(mat("blue", [0.1, 0.2, 0.9]));
+    let m = mesh_sdf(&a.union(b, 0.1), 0.02, 1).unwrap();
+    let before = m.faces.len() * 2; // quads -> triangles
+    let d = forma_core::ops::decimate_mesh(&m, 0.2, None, 2).unwrap();
+    let inv = check_closed(&d, "decimated painted balls");
+    assert!(d.faces.len() < before / 4, "{} -> {}", before, d.faces.len());
+    assert_eq!(inv.genus, 0);
+    assert_eq!(d.materials.len(), 2);
+    let red = d.materials.iter().position(|x| x.name == "red").unwrap() as u16;
+    let blue = d.materials.iter().position(|x| x.name == "blue").unwrap() as u16;
+    // The seam stays near the midplane: no red face on the blue side or vice versa (beyond 0.06).
+    for fi in 0..d.faces.len() {
+        let x = face_centroid(&d, fi).x;
+        if x < -0.06 {
+            assert_eq!(d.faces[fi].mat_id, red, "x={x}");
+        }
+        if x > 0.06 {
+            assert_eq!(d.faces[fi].mat_id, blue, "x={x}");
+        }
+    }
+}

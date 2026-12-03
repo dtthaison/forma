@@ -133,6 +133,56 @@ impl Framebuffer {
         }
     }
 
+    /// Gouraud variant of `raster_tri` (per-vertex colours), used for smooth-shaded organic meshes.
+    fn raster_tri_g(
+        &mut self,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        c: [[f32; 3]; 3],
+        vp: (i32, i32, i32, i32),
+    ) {
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        if area.abs() < 1e-4 {
+            return;
+        }
+        let min_x = p0[0].min(p1[0]).min(p2[0]).floor() as i32;
+        let max_x = p0[0].max(p1[0]).max(p2[0]).ceil() as i32;
+        let min_y = p0[1].min(p1[1]).min(p2[1]).floor() as i32;
+        let max_y = p0[1].max(p1[1]).max(p2[1]).ceil() as i32;
+        let x0 = min_x.max(vp.0);
+        let x1 = max_x.min(vp.2 - 1);
+        let y0 = min_y.max(vp.1);
+        let y1 = max_y.min(vp.3 - 1);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let inv_area = 1.0 / area;
+        for y in y0..=y1 {
+            let py = y as f32 + 0.5;
+            let row = y as usize * self.w;
+            for x in x0..=x1 {
+                let px = x as f32 + 0.5;
+                // Barycentric weights of the pixel centre (w0 for p0, w1 for p1, w2 for p2).
+                let w0 = ((p1[0] - px) * (p2[1] - py) - (p2[0] - px) * (p1[1] - py)) * inv_area;
+                let w1 = ((p2[0] - px) * (p0[1] - py) - (p0[0] - px) * (p2[1] - py)) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                    let z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                    let pi = row + x as usize;
+                    if z < self.zbuf[pi] {
+                        self.zbuf[pi] = z;
+                        let ci = pi * 3;
+                        for k in 0..3 {
+                            let v = w0 * c[0][k] + w1 * c[1][k] + w2 * c[2][k];
+                            self.rgb[ci + k] = v.clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn draw_line_z(
         &mut self,
         p0: [f32; 3],
@@ -232,7 +282,25 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     let radius = (bb.size().len() * 0.5).max(1e-4);
 
     // Pre-extract triangles with normals & base colors
-    let mut tris: Vec<([Vec3; 3], Vec3, [f32; 3])> = Vec::with_capacity(mesh.faces.len() * 2);
+    let organic: Vec<bool> = mesh.faces.iter().map(|f| f.has_tag("organic")).collect();
+    // Smooth (area-weighted) vertex normals, only accumulated from organic faces: voxel-scale facets of an
+    // implicit surface read as one smooth skin instead of a stippled mosaic.
+    let mut vnorm: Vec<Vec3> = vec![Vec3::ZERO; mesh.verts.len()];
+    let any_organic = organic.iter().any(|&o| o);
+    if any_organic {
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            if !organic[fi] {
+                continue;
+            }
+            let n = mesh.face_normal(fi) * mesh.face_area(fi).max(1e-12);
+            for &vi in f.verts.iter() {
+                vnorm[vi] += n;
+            }
+        }
+    }
+    // (corner positions, face normal, base colour, per-corner smooth normals for organic faces)
+    #[allow(clippy::type_complexity)]
+    let mut tris: Vec<([Vec3; 3], Vec3, [f32; 3], Option<[Vec3; 3]>)> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
@@ -243,11 +311,17 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
             [0.66, 0.75, 0.86]
         };
         for [a, b, c] in mesh.triangulate_face(fi) {
-            tris.push(([mesh.verts[a], mesh.verts[b], mesh.verts[c]], n, base_rgb));
+            let sn = if organic[fi] {
+                let nz = |v: Vec3| if v.len() > 1e-12 { v.normalized() } else { n };
+                Some([nz(vnorm[a]), nz(vnorm[b]), nz(vnorm[c])])
+            } else {
+                None
+            };
+            tris.push(([mesh.verts[a], mesh.verts[b], mesh.verts[c]], n, base_rgb, sn));
         }
     }
 
-    // Collect crisp feature edges (dihedral > 22 deg or boundary)
+    // Collect crisp feature edges (dihedral > 22 deg or boundary; organic-organic edges need > 60 deg)
     let mut edge_map: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(mesh.faces.len() * 2);
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = f.verts.len();
@@ -260,12 +334,14 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         }
     }
     let cos_thresh = 22.0f64.to_radians().cos();
+    let cos_thresh_organic = 60.0f64.to_radians().cos();
     let mut feature_edges: Vec<(Vec3, Vec3)> = Vec::new();
     for ((u, v), inc) in edge_map {
         let is_sharp = if inc.len() != 2 {
             true
         } else {
-            face_normals[inc[0]].dot(face_normals[inc[1]]) < cos_thresh
+            let th = if organic[inc[0]] && organic[inc[1]] { cos_thresh_organic } else { cos_thresh };
+            face_normals[inc[0]].dot(face_normals[inc[1]]) < th
         };
         if is_sharp {
             feature_edges.push((mesh.verts[u], mesh.verts[v]));
@@ -303,24 +379,33 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
         let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
 
-        for (tv, n, base) in &tris {
-            // Backface cull on outward-wound solids (cam.fwd points into scene, so front normals have dot < 0)
-            if n.dot(cam.fwd) > 0.05 {
-                continue;
-            }
+        let shade = |n: Vec3, base: &[f32; 3]| -> [f32; 3] {
             let ndotk = n.dot(key_dir).abs();
             let ndotf = n.dot(fill_dir).max(0.0);
             let hemi = 0.5 + 0.5 * n.z;
             let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-            let col = [
-                (base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                (base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                (base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
-            ];
+            [base[0] * lum * 255.0, base[1] * lum * 255.0, base[2] * lum * 255.0]
+        };
+        for (tv, n, base, sn) in &tris {
+            // Backface cull on outward-wound solids (cam.fwd points into scene, so front normals have dot < 0)
+            if n.dot(cam.fwd) > 0.05 {
+                continue;
+            }
             let p0 = project(tv[0]);
             let p1 = project(tv[1]);
             let p2 = project(tv[2]);
-            fb.raster_tri(p0, p1, p2, col, *vp);
+            if let Some(sn) = sn {
+                let c = [shade(sn[0], base), shade(sn[1], base), shade(sn[2], base)];
+                fb.raster_tri_g(p0, p1, p2, c, *vp);
+            } else {
+                let c = shade(*n, base);
+                let col = [
+                    c[0].clamp(0.0, 255.0) as u8,
+                    c[1].clamp(0.0, 255.0) as u8,
+                    c[2].clamp(0.0, 255.0) as u8,
+                ];
+                fb.raster_tri(p0, p1, p2, col, *vp);
+            }
         }
 
         // Crisp dark feature edges

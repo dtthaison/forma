@@ -137,6 +137,9 @@ Signed-distance shapes blend smoothly and mesh to one watertight, manifold surfa
 | `capsule(a, b, r)` · `rcone(a, b, ra, rb)` | `a`,`b` = `(x,y,z)` ends; `rcone` tapers (horns, legs) |
 | `rbox(w, d, h, round)` | rounded box (overall size `w,d,h`) |
 | `limb(points_or_bezier, r0, r1)` | tube along a polyline or `bezier()`/`bspline()` curve, radius tapers `r0 -> r1` (tails, necks) |
+| `slab(points2d, thickness, round=0)` | polygon `[(u,v),...]` in the local XY plane, extruded symmetrically along local Z, edges rounded by `round`; exact polygon distance (any winding, concave ok). Wing membranes, fins, ears, frills: `rot=(90,0,0)` stands it up |
+
+Colour (per part): `ball(0.1, color=(r,g,b))` or `sdf | paint((r,g,b))` / `paint("name", color=(r,g,b), metallic=0, roughness=0.6)`; `color` also takes `"#rrggbb"`. `paint` assigns the material to **every leaf below it and overrides inner paints**. When meshing, each face gets the material of the leaf that defines the surface at its centroid: `blend` -> the nearer operand, `overlap` -> the farther one, `carve` -> the cutter's material if it has one (dark eye sockets), else the base's. If some leaves are unpainted they get the default material. Materials survive `smooth`, `decimate` (colour seams are pinned so they keep their shape) and export (.glb has one primitive per material, `--scene` names the node after the part). The 4-view preview shades `organic` meshes smoothly and only draws creases above 60 degrees.
 
 Ops: `blend(o, k=0.1)` smooth union · `carve(o, k=0.05)` smooth subtract · `overlap(o, k)` smooth intersect · `move` / `rot` / `scale(s)` (uniform only) · `mirror(x)` · `mesh(voxel=0)` (alias `voxelize`).
 An SDF assigned to a name that is not used again becomes a part automatically (default voxel = size/64); any mesh op (`decimate`, `mat`, `smooth`, `cut`, ...) meshes it first.
@@ -147,17 +150,20 @@ head  = ellipsoid(0.29, 0.26, 0.24, at=(0, -0.05, 0.68))
 horns = limb([(0.12, 0, 0.85), (0.17, 0.04, 0.97), (0.2, 0.13, 1.05)], 0.055, 0.008) | mirror(x)
 legs  = rcone((0.13, 0, 0.22), (0.14, -0.06, 0.08), 0.085, 0.07) | mirror(x)
 tail  = limb(bezier([(0, 0.16, 0.2), (0, 0.45, 0.12), (0.3, 0.55, 0.12), (0.38, 0.38, 0.27)]), 0.12, 0.02)
-eyes  = ball(0.06, at=(0.115, -0.25, 0.72)) | mirror(x)
+eyes  = ball(0.06, at=(0.115, -0.25, 0.72), color=(0.06, 0.07, 0.1)) | mirror(x)
 dragon = body | blend(head, 0.12) | blend(horns, 0.03) | blend(legs, 0.08) | blend(tail, 0.1)
   | carve(eyes, 0.02) | mesh(voxel=0.01) | decimate(0.5) | align_z0()
 ```
-Full model: `examples/characters/dragon.forma`.
+Bat wing recipe (flat in a local plane, then tilted and mounted): `membrane = slab(pts, 0.024, round=0.01, color=tint) | carve(ball(0.07, at=notch), 0.02)` for the scalloped trailing edge, `| blend(finger_limb, 0.015)` for the finger bones, then `| rot(58, 0, 35) | translate(shoulder) | mirror(x)`.
+Full painted model: `examples/characters/dragon.forma` (about 15k faces, 9 materials); game-ready ~4k-triangle version: `examples/characters/dragon_lowpoly.forma` (`| decimate(faces=4000) | smooth(40)`).
 
 Tips:
 - `k` of about 0.05–0.3 of the part size; small `k` keeps creases (horn tips, eyes), large `k` melts parts together.
 - `mirror(x)` keeps only the x >= 0 half of what it is applied to and reflects it: put each side part at x > 0 (parts centred on x = 0 are fine).
 - Smaller `voxel` = more detail but slower (grid capped at ~150 cells per axis); features thinner than ~2 voxels vanish. Start with `mesh(voxel=0.01)` for a 1 m character.
-- Follow with `| decimate(0.5)` for a game-ready poly count and `| align_z0()` to sit on the ground.
+- Follow with `| decimate(0.5)` (or `decimate(faces=4000)`) for a game-ready poly count and `| align_z0()` to sit on the ground. Decimation keeps the solid watertight/manifold and the colour seams; add `| smooth(40)` for smooth shading in the export.
+- Thin shapes (`slab`, thin `limb` tips) need >= 2-3 voxels of thickness or they get ragged or vanish: use 0.02-0.03 m at `voxel=0.008`.
+- Two separate 1-voxel specks usually mean a shape floating inside a carved cavity: overlap it with the cavity wall.
 - `scale` on SDFs is uniform only; use `ellipsoid`/`rbox` radii for non-uniform shapes.
 
 ---

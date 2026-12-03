@@ -321,14 +321,71 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
-        "ball" => &["r", "radius", "rot", "rotate", "at", "center"],
-        "ellipsoid" => &["rx", "ry", "rz", "rot", "rotate", "at", "center"],
-        "capsule" => &["a", "b", "r", "radius", "rot", "rotate", "at", "center"],
-        "rcone" => &["a", "b", "ra", "rb", "r0", "r1", "rot", "rotate", "at", "center"],
-        "rbox" => &["w", "width", "sx", "d", "depth", "sy", "h", "height", "sz", "round", "r", "radius", "rot", "rotate", "at", "center"],
-        "limb" => &["points", "pts", "r0", "r1", "r", "rot", "rotate", "at", "center"],
+        "ball" => &["r", "radius", "rot", "rotate", "at", "center", "color", "name", "metallic", "roughness"],
+        "ellipsoid" => &["rx", "ry", "rz", "rot", "rotate", "at", "center", "color", "name", "metallic", "roughness"],
+        "capsule" => &["a", "b", "r", "radius", "rot", "rotate", "at", "center", "color", "name", "metallic", "roughness"],
+        "rcone" => &["a", "b", "ra", "rb", "r0", "r1", "rot", "rotate", "at", "center", "color", "name", "metallic", "roughness"],
+        "rbox" => &["w", "width", "sx", "d", "depth", "sy", "h", "height", "sz", "round", "r", "radius", "rot", "rotate", "at", "center", "color", "name", "metallic", "roughness"],
+        "limb" => &["points", "pts", "r0", "r1", "r", "rot", "rotate", "at", "center", "color", "name", "metallic", "roughness"],
+        "slab" => &["points", "pts", "thickness", "t", "round", "rot", "rotate", "at", "center", "color", "name", "metallic", "roughness"],
         _ => return None,
     })
+}
+
+/// Parse `(r, g, b)` (0..1) or `"#rrggbb"` into a colour.
+fn parse_color(v: &Val, ctx: &str) -> Result<[f32; 3], String> {
+    match v {
+        Val::Str(h) => {
+            let t = h.trim_start_matches('#');
+            if t.len() == 6 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+                let ch = |i: usize| u8::from_str_radix(&t[i..i + 2], 16).unwrap_or(0) as f32 / 255.0;
+                Ok([ch(0), ch(2), ch(4)])
+            } else {
+                Err(format!("{ctx}: colour string must look like \"#rrggbb\" (got \"{h}\")"))
+            }
+        }
+        other => {
+            let c = other.as_vec3(ctx)?;
+            if !(c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) {
+                return Err(format!("{ctx}: colour must be finite"));
+            }
+            Ok([c.x.clamp(0.0, 1.0) as f32, c.y.clamp(0.0, 1.0) as f32, c.z.clamp(0.0, 1.0) as f32])
+        }
+    }
+}
+
+/// Material from `paint("name", color=(r,g,b), metallic=0, roughness=0.6)` style arguments.
+/// A positional string is the name unless it is a `#rrggbb` colour; a positional tuple is the colour.
+/// Returns `None` when no colour was given at all.
+fn parse_paint(pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<Option<forma_core::Material>, String> {
+    let mut name: Option<String> = kw.get("name").map(|v| v.as_str(ctx).map(|s| s.to_string())).transpose()?;
+    let mut color: Option<[f32; 3]> = kw.get("color").map(|v| parse_color(v, ctx)).transpose()?;
+    for v in pos {
+        match v {
+            Val::Str(s) if !s.starts_with('#') && name.is_none() => name = Some(s.clone()),
+            Val::Str(_) | Val::List(_) if color.is_none() => color = Some(parse_color(v, ctx)?),
+            _ => return Err(format!("{ctx}: unexpected argument (use paint(\"name\", color=(r,g,b)))")),
+        }
+    }
+    let Some(c) = color else {
+        return Ok(None);
+    };
+    let metallic = kw.get("metallic").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0) as f32;
+    let roughness = kw.get("roughness").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.6) as f32;
+    let name = name.unwrap_or_else(|| {
+        format!(
+            "c_{:02x}{:02x}{:02x}",
+            (c[0] * 255.0).round() as u8,
+            (c[1] * 255.0).round() as u8,
+            (c[2] * 255.0).round() as u8
+        )
+    });
+    Ok(Some(forma_core::Material {
+        name,
+        color: [c[0], c[1], c[2], 1.0],
+        metallic: metallic.clamp(0.0, 1.0),
+        roughness: roughness.clamp(0.0, 1.0),
+    }))
 }
 
 fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
@@ -354,6 +411,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "blend" | "carve" | "overlap" => &["other", "k", "at"],
+        "paint" => &["name", "color", "metallic", "roughness"],
         "mesh" | "voxelize" => &["voxel", "voxel_size", "size"],
         _ => return None,
     })
@@ -769,6 +827,7 @@ impl<'a> Parser<'a> {
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
             | "mat" | "material" | "color"
+            | "paint"
             | "blend" | "carve" | "overlap" | "mesh" | "voxelize" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target shape as first argument (or use `shape | {name}(...)`)"));
@@ -777,7 +836,7 @@ impl<'a> Parser<'a> {
                 let base = rest.remove(0);
                 return self.apply_op_val(base, name, rest, kw, line, &ctx);
             }
-            "ball" | "ellipsoid" | "capsule" | "rcone" | "rbox" | "limb" => {
+            "ball" | "ellipsoid" | "capsule" | "rcone" | "rbox" | "limb" | "slab" => {
                 return self.build_sdf(name, &pos, &kw, &ctx);
             }
             _ => {}
@@ -1082,6 +1141,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Val, String> {
         const SDF_OPS: &[&str] = &[
             "blend", "carve", "overlap", "translate", "move", "rotate", "rot", "scale", "mirror", "mesh", "voxelize",
+            "paint",
         ];
         match base {
             Val::Sdf(node) if SDF_OPS.contains(&op_name) => self.apply_sdf_op(node, op_name, pos, kw, line),
@@ -1193,8 +1253,34 @@ impl<'a> Parser<'a> {
                 }
                 SdfNode::limb(pts, r0, r1)
             }
+            "slab" => {
+                let pts = kw
+                    .get("points")
+                    .or_else(|| kw.get("pts"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing points (list of (u, v) pairs in the local XY plane)"))?
+                    .as_vec2_list(ctx)?;
+                if pts.len() < 3 {
+                    return Err(format!("{ctx}: slab needs at least 3 points"));
+                }
+                if pts.len() > 1024 {
+                    return Err(format!("{ctx}: slab has {} points (max 1024)", pts.len()));
+                }
+                if pts.iter().any(|(u, v)| !u.is_finite() || !v.is_finite()) {
+                    return Err(format!("{ctx}: slab points must be finite"));
+                }
+                let t = positive(num(1, &["thickness", "t"], None)?, "thickness")?;
+                let round = non_neg(num(2, &["round"], Some(0.0))?, "round")?;
+                SdfNode::slab(pts, t, round)
+            }
             _ => return Err(format!("{ctx}: unknown shape '{name}'")),
         };
+        if kw.contains_key("color") || kw.contains_key("name") || kw.contains_key("metallic") || kw.contains_key("roughness") {
+            let none: [Val; 0] = [];
+            let mat = parse_paint(&none, kw, ctx)?
+                .ok_or(format!("{ctx}: name/metallic/roughness need color=(r,g,b)"))?;
+            node = node.paint(mat);
+        }
         if let Some(rot) = kw.get("rot").or_else(|| kw.get("rotate")) {
             let rv = rot.as_vec3(ctx)?;
             node = node.rotate_deg(rv.x, rv.y, rv.z);
@@ -1289,6 +1375,11 @@ impl<'a> Parser<'a> {
                     other => return Err(format!("{ctx}: axis must be x, y or z (got '{other}')")),
                 };
                 Ok(Val::Sdf(node.mirror(axis)))
+            }
+            "paint" => {
+                let mat = parse_paint(&pos, &kw, &ctx)?
+                    .ok_or(format!("{ctx}: needs a colour: paint((r, g, b)) or paint(\"name\", color=(r, g, b))"))?;
+                Ok(Val::Sdf(node.paint(mat)))
             }
             "mesh" | "voxelize" => {
                 let vs = kw
@@ -1489,6 +1580,12 @@ impl<'a> Parser<'a> {
                     roughness: roughness.clamp(0.0, 1.0),
                 };
                 mesh.assign_material(mat, tag_filter);
+                Ok(mesh)
+            }
+            "paint" => {
+                let mat = parse_paint(&pos, &kw, &ctx)?
+                    .ok_or(format!("{ctx}: needs a colour: paint((r, g, b)) or paint(\"name\", color=(r, g, b))"))?;
+                mesh.assign_material(mat, None);
                 Ok(mesh)
             }
             "color" => {

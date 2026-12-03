@@ -1284,6 +1284,41 @@ pub fn decimate_mesh(
         }
     }
 
+    // Material boundaries: vertices touching faces of different materials are pinned to the boundary
+    // (they only collapse along a boundary edge, or onto their own position), and boundary edges get a
+    // heavy quadric plane so the colour seams keep their shape. Nothing changes for single-material meshes.
+    let multi_mat = tris.iter().any(|t| t.1 != tris[0].1);
+    let mut bnd = vec![false; verts.len()];
+    if multi_mat {
+        let mut edge_tris: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
+        for (ti, (t, _, _)) in tris.iter().enumerate() {
+            for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let e = if a < b { (a, b) } else { (b, a) };
+                edge_tris.entry(e).or_default().push(ti);
+            }
+        }
+        for (&(a, b), inc) in &edge_tris {
+            if inc.len() == 2 && tris[inc[0]].1 != tris[inc[1]].1 {
+                bnd[a] = true;
+                bnd[b] = true;
+                let ed = verts[b] - verts[a];
+                for &ti in inc {
+                    let t = tris[ti].0;
+                    let fnrm = (verts[t[1]] - verts[t[0]]).cross(verts[t[2]] - verts[t[0]]);
+                    let pn = ed.cross(fnrm);
+                    let l = pn.len();
+                    if l > 1e-15 {
+                        let n = pn / l;
+                        let d = -n.dot(verts[a]);
+                        let w = 8.0 * ed.len().max(1e-4);
+                        quadrics[a].add_plane(n.x * w, n.y * w, n.z * w, d * w);
+                        quadrics[b].add_plane(n.x * w, n.y * w, n.z * w, d * w);
+                    }
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct EdgeItem {
         cost: f64,
@@ -1410,8 +1445,33 @@ pub fn decimate_mesh(
             continue;
         }
 
+        let mut new_p = item.best_pt;
+        if multi_mat && (bnd[u] || bnd[v]) {
+            if bnd[u] && bnd[v] {
+                // Only slide along the seam: the edge itself must separate two materials.
+                let mut seam = false;
+                let mut first_mat: Option<u16> = None;
+                for &ti in &v_tris[u] {
+                    if !alive_tri[ti] { continue; }
+                    let t = tris[ti].0;
+                    if t[0] == v || t[1] == v || t[2] == v {
+                        match first_mat {
+                            None => first_mat = Some(tris[ti].1),
+                            Some(m) => seam = m != tris[ti].1,
+                        }
+                    }
+                }
+                if !seam { continue; }
+                let q = quadrics[u].add(&quadrics[v]);
+                new_p = if q.eval(verts[u]) <= q.eval(verts[v]) { verts[u] } else { verts[v] };
+            } else if bnd[u] {
+                new_p = verts[u];
+            } else {
+                new_p = verts[v];
+            }
+        }
+
         // Normal-flip & degeneracy check on all surviving incident triangles
-        let new_p = item.best_pt;
         let mut bad = false;
         for &ti in v_tris[u].iter().chain(v_tris[v].iter()) {
             if !alive_tri[ti] { continue; }
@@ -1441,6 +1501,7 @@ pub fn decimate_mesh(
         quadrics[u] = quadrics[u].add(&quadrics[v]);
         alive_vert[v] = false;
         vert_ver[u] = vert_ver[u].wrapping_add(1);
+        bnd[u] = bnd[u] || bnd[v];
 
         let moved = std::mem::take(&mut v_tris[v]);
         for ti in moved {
