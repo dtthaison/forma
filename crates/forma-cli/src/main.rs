@@ -6,7 +6,7 @@
 //!   forma version
 
 use forma_core::Scene;
-use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{eval_script, rigging, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{self, Command};
@@ -22,6 +22,9 @@ fn print_help() {
            forma spec [--dialect pipe|compact] [--gbnf]\n\
            forma --help\n\
          \n\
+         Rigged parts (`| rig(\"dragon\") | anim(\"all\")`) export a skinned, animated .glb; --pose walk@0.25 (seconds,\n\
+         or walk@50%) renders a posed frame, --anim-sheet walk renders a 4-frame strip of one cycle.\n\
+         \n\
          Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
          emits compact spatial/topological diagnostics to stdout, and exports deterministically."
     );
@@ -35,7 +38,7 @@ fn export_with_blend_bridge(scene: &Scene, out: &PathBuf) -> Result<(), String> 
         .unwrap_or_default();
     if ext == "blend" {
         let tmp_glb = out.with_extension("tmp_forma.glb");
-        scene.export(&tmp_glb, None).map_err(|e| e.to_string())?;
+        rigging::export_file(scene, &tmp_glb, None)?;
         let blender = std::env::var("BLENDER_BIN")
             .unwrap_or_else(|_| "/Applications/Blender.app/Contents/MacOS/Blender".into());
         let py = format!(
@@ -58,8 +61,24 @@ fn export_with_blend_bridge(scene: &Scene, out: &PathBuf) -> Result<(), String> 
         }
         Ok(())
     } else {
-        scene.export(out, None).map(|_| ()).map_err(|e| e.to_string())
+        rigging::export_file(scene, out, None)
     }
+}
+
+/// Render `png`: the 4-view contact sheet of the latest part, optionally posed (`--pose clip@t`), or a
+/// 4-frame strip of one animation cycle (`--anim-sheet clip`).
+fn render_png(scene: &Scene, png: &std::path::Path, size: usize, pose: Option<&str>, sheet: Option<&str>, view: &str) -> Result<(), String> {
+    if let Some(clip) = sheet {
+        let frames = rigging::pose_frames(scene, None, clip, 4)?;
+        let bytes = forma_core::render::render_strip_png_bytes(&frames, size, view)?;
+        return std::fs::write(png, bytes).map_err(|e| e.to_string());
+    }
+    if let Some(spec) = pose {
+        let mesh = rigging::pose_part(scene, None, spec)?;
+        let bytes = forma_core::render::render_quad_png_bytes(&mesh, size)?;
+        return std::fs::write(png, bytes).map_err(|e| e.to_string());
+    }
+    scene.render_preview(png, None, size).map_err(|e| e.to_string())
 }
 
 fn main() {
@@ -137,6 +156,9 @@ fn main() {
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
+    let mut pose: Option<String> = None;
+    let mut anim_sheet: Option<String> = None;
+    let mut sheet_view = String::from("iso");
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -191,6 +213,18 @@ fn main() {
                 render_size = args[i + 1].parse().unwrap_or(512);
                 i += 2;
             }
+            "--pose" | "--anim-sheet" | "--view" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: {} requires a value", args[i]);
+                    process::exit(2);
+                }
+                match args[i].as_str() {
+                    "--pose" => pose = Some(args[i + 1].clone()),
+                    "--anim-sheet" => anim_sheet = Some(args[i + 1].clone()),
+                    _ => sheet_view = args[i + 1].clone(),
+                }
+                i += 2;
+            }
             "--strict" => {
                 strict = true;
                 i += 1;
@@ -239,7 +273,7 @@ fn main() {
         Ok(obs) => {
             if let Some(ref out) = out_path {
                 if export_scene {
-                    match scene.export_scene_glb_bytes(true) {
+                    match rigging::export_scene_glb(&scene, true) {
                         Ok(bytes) => {
                             if let Err(e) = std::fs::write(out, bytes) {
                                 eprintln!("ERR: scene export failed: {e}");
@@ -257,7 +291,7 @@ fn main() {
                 }
             }
             if let Some(ref png) = render_path {
-                if let Err(e) = scene.render_preview(png, None, render_size) {
+                if let Err(e) = render_png(&scene, png, render_size, pose.as_deref(), anim_sheet.as_deref(), &sheet_view) {
                     eprintln!("ERR: render failed: {e}");
                     process::exit(1);
                 }

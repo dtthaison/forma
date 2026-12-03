@@ -127,7 +127,7 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 .map_or(false, |s| s.eq_ignore_ascii_case("png"));
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
             if is_scene {
-                match scene.export_scene_glb_bytes(true) {
+                match forma_lang::rigging::export_scene_glb(scene, true) {
                     Ok(bytes) => match std::fs::write(&path, &bytes) {
                         Ok(()) => (false, format!("OK exported multi-node scene '{p}' ({} bytes, parts={})", bytes.len(), scene.part_names().len())),
                         Err(e) => (true, format!("ERR: {e}")),
@@ -137,11 +137,23 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
             } else if is_png {
                 let sz = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
                 let t0 = std::time::Instant::now();
-                match scene.render_preview(&path, part, sz) {
+                let rendered = scene.render_preview(&path, part, sz).map_err(|e| e.to_string());
+                match rendered {
                     Ok(()) => (
                         false,
                         format!("OK rendered {sz}x{sz} quad preview '{p}' [{:.2}ms]", t0.elapsed().as_secs_f64() * 1000.0),
                     ),
+                    Err(e) => (true, format!("ERR: {e}")),
+                }
+            } else if path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("glb"))
+                && forma_lang::rigging::has_rig(scene, part)
+            {
+                // A rigged part exports as a skinned, animated glb (other formats stay static).
+                match forma_lang::rigging::export_bytes(scene, "glb", part) {
+                    Ok(bytes) => match std::fs::write(&path, &bytes) {
+                        Ok(()) => (false, format!("OK exported skinned+animated glb '{p}' ({} bytes)", bytes.len())),
+                        Err(e) => (true, format!("ERR: {e}")),
+                    },
                     Err(e) => (true, format!("ERR: {e}")),
                 }
             } else {

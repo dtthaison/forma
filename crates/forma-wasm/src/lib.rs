@@ -240,6 +240,12 @@ pub extern "C" fn forma_session_export(
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
+        if ext == "glb" && forma_lang::rigging::has_rig(scene, part_opt.as_deref()) {
+            return match forma_lang::rigging::export_bytes(scene, "glb", part_opt.as_deref()) {
+                Ok(bytes) => s.set_ok_bytes(bytes),
+                Err(e) => s.set_err(e),
+            };
+        }
         let mesh = match scene.merged_mesh(part_opt.as_deref()) {
             Ok(m) => m,
             Err(e) => return s.set_err(e.to_string()),
