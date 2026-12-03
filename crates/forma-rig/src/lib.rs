@@ -5,7 +5,7 @@
 //!
 //! ```ignore
 //! let skel = Skeleton::preset("dragon", &mesh, &Landmarks::default())?;
-//! let weights = compute_weights(&mesh, &skel);
+//! let weights = compute_weights(&mesh, &skel)?;
 //! let clips = Clip::presets(&skel, &AnimOptions::default());
 //! let glb = write_skinned_glb(&mesh, &skel, &weights, &clips, true)?;
 //! ```
@@ -18,7 +18,7 @@ pub mod skeleton;
 pub mod skin;
 
 pub use anim::{pose_mesh, pose_mesh_with, world_transforms, AnimOptions, Clip, Pose, Track};
-pub use gltf_export::{write_skinned_glb, write_skinned_glb_named};
+pub use gltf_export::{write_scene_skinned_glb, write_skinned_glb, write_skinned_glb_named, RigRef, ScenePart};
 pub use quat::Quat;
-pub use skeleton::{Bone, Landmarks, Skeleton};
-pub use skin::{compute_weights, compute_weights_with, SkinOptions, SkinWeights};
+pub use skeleton::{Bone, Landmarks, Skeleton, MAX_BONES};
+pub use skin::{compute_weights, compute_weights_with, SkinOptions, SkinWeights, MAX_SKIN_WORK};

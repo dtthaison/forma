@@ -7,7 +7,7 @@
 //! heuristic: a horn is far from the wing along the surface even though it is close in space, so
 //! it follows the head. Fully deterministic (no hashing order or threads involved).
 
-use crate::skeleton::Skeleton;
+use crate::skeleton::{Skeleton, MAX_BONES};
 use forma_core::math::Vec3;
 use forma_core::mesh::PolyMesh;
 
@@ -49,8 +49,33 @@ impl Default for SkinOptions {
     }
 }
 
-pub fn compute_weights(mesh: &PolyMesh, skel: &Skeleton) -> SkinWeights {
+/// Most bone candidates kept per vertex while building the weights (only the best four survive into
+/// the output; the extra headroom costs nothing and keeps the selection obviously order-independent).
+const KEEP_PER_VERTEX: usize = 8;
+
+/// Upper bound on `vertices x bones`: skinning runs one surface-distance search per bone over the whole
+/// mesh, so the work grows with this product. About a minute of CPU at the limit.
+pub const MAX_SKIN_WORK: usize = 50_000_000;
+
+/// Skin weights with the default options. Fails (instead of running for ages or panicking) on an empty
+/// or non-finite mesh, more than [`MAX_BONES`] bones, or too much `vertices x bones` work.
+pub fn compute_weights(mesh: &PolyMesh, skel: &Skeleton) -> Result<SkinWeights, String> {
     compute_weights_with(mesh, skel, &SkinOptions::default())
+}
+
+/// Insert `item` into `list` kept sorted by weight (heavier first, ties by lower joint index) and
+/// capped at `cap` entries.
+fn push_top(list: &mut Vec<(u16, f64)>, item: (u16, f64), cap: usize) {
+    let better = |a: &(u16, f64), b: &(u16, f64)| match b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) {
+        std::cmp::Ordering::Equal => a.0 < b.0,
+        o => o == std::cmp::Ordering::Less,
+    };
+    let pos = list.iter().position(|e| better(&item, e)).unwrap_or(list.len());
+    if pos >= cap {
+        return;
+    }
+    list.insert(pos, item);
+    list.truncate(cap);
 }
 
 fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
@@ -72,11 +97,27 @@ fn segment_distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     d + 0.5 * overshoot
 }
 
-pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions) -> SkinWeights {
+pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions) -> Result<SkinWeights, String> {
     let nv = mesh.verts.len();
     let nb = skel.bones.len();
     if nb == 0 {
-        return SkinWeights { joints: vec![[0; 4]; nv], weights: vec![[1.0, 0.0, 0.0, 0.0]; nv] };
+        return Ok(SkinWeights { joints: vec![[0; 4]; nv], weights: vec![[1.0, 0.0, 0.0, 0.0]; nv] });
+    }
+    if nb > MAX_BONES {
+        return Err(format!("skeleton has {nb} bones; skinning supports at most {MAX_BONES}"));
+    }
+    if nv == 0 {
+        return Err("cannot compute skin weights for a mesh with no vertices".into());
+    }
+    if mesh.verts.iter().any(|v| !v.is_finite()) {
+        return Err("cannot compute skin weights: the mesh has non-finite vertex positions".into());
+    }
+    if nv.saturating_mul(nb) > MAX_SKIN_WORK {
+        return Err(format!(
+            "mesh has {nv} vertices and the skeleton {nb} bones ({} vertex-bone pairs, limit {MAX_SKIN_WORK}); \
+             reduce the mesh first, e.g. `| decimate(faces=...)`, or use fewer bones",
+            nv.saturating_mul(nb)
+        ));
     }
     let bb = mesh.aabb();
     let size = bb.size();
@@ -151,19 +192,22 @@ pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions)
 
     // --- initial weights, one bone at a time ---
     let is_thigh: Vec<bool> = skel.bones.iter().map(|b| b.name.starts_with("thigh")).collect();
-    let mut cur: Vec<Vec<(u16, f64)>> = vec![Vec::with_capacity(8); nv];
+    // Streaming: each vertex keeps only its best KEEP_PER_VERTEX candidates, never a bones x vertices matrix.
+    let mut cur: Vec<Vec<(u16, f64)>> = vec![Vec::with_capacity(KEEP_PER_VERTEX + 1); nv];
     for (i, b) in skel.bones.iter().enumerate() {
         let seg: Vec<f64> = mesh.verts.iter().map(|v| segment_distance(*v, b.head, b.tail)).collect();
         let mut seeds: Vec<(usize, f64)> = (0..nv).filter(|&vi| seg[vi] <= radius[i]).map(|vi| (vi, 0.0)).collect();
         if seeds.is_empty() {
             // A bone thinner than any vertex distance: seed from the closest vertex.
-            let mut best = (0usize, f64::INFINITY);
+            let mut best: Option<(usize, f64)> = None;
             for (vi, &d) in seg.iter().enumerate() {
-                if d < best.1 {
-                    best = (vi, d);
+                if best.is_none_or(|b| d < b.1) {
+                    best = Some((vi, d));
                 }
             }
-            seeds.push((best.0, 0.0));
+            if let Some((vi, _)) = best {
+                seeds.push((vi, 0.0));
+            }
         }
         let geo = surface_distance(&mesh.verts, &adj, &seeds);
         for vi in 0..nv {
@@ -178,7 +222,7 @@ pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions)
             }
             let g = if geo[vi].is_finite() { geo[vi] } else { seg[vi] };
             let d = g + opt.euclid_blend * seg[vi];
-            cur[vi].push((i as u16, f / (d * d + eps * eps).powf(opt.power * 0.5)));
+            push_top(&mut cur[vi], (i as u16, f / (d * d + eps * eps).powf(opt.power * 0.5)), KEEP_PER_VERTEX);
         }
     }
     let cur_in = std::mem::take(&mut cur);
@@ -263,7 +307,7 @@ pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions)
         joints.push(j);
         weights.push(wf);
     }
-    SkinWeights { joints, weights }
+    Ok(SkinWeights { joints, weights })
 }
 
 /// Multi-source Dijkstra over the mesh edges. Unreached vertices stay at infinity.

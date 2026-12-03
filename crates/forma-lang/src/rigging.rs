@@ -104,7 +104,8 @@ mod imp {
                 mesh,
                 &self.skeleton,
                 &SkinOptions { smooth_radius: 0.12, power: 2.0, ..SkinOptions::default() },
-            );
+            )
+            .map_err(|e| format!("line {}: rig: {e}", self.line))?;
             Ok(RigData { kind: self.kind, skeleton: self.skeleton, weights, clips })
         }
     }
@@ -153,14 +154,20 @@ mod imp {
         forma_core::export::export_mesh_bytes(&mesh, &ext)
     }
 
+    /// Every part of the scene as one glTF: rigged parts keep their skeleton, skin and animations, the
+    /// others are written as static meshes next to them.
     pub fn export_scene_glb(scene: &Scene, yup: bool) -> Result<Vec<u8>, String> {
         let names = scene.part_names();
-        if names.len() == 1 {
-            if let Some(b) = skinned_glb(scene, &names[0], yup)? {
-                return Ok(b);
-            }
+        if !names.iter().any(|n| rig_of(scene, n).is_some()) {
+            return scene.export_scene_glb_bytes(yup).map_err(|e| e.to_string());
         }
-        scene.export_scene_glb_bytes(yup).map_err(|e| e.to_string())
+        let mut parts: Vec<forma_rig::ScenePart> = Vec::with_capacity(names.len());
+        for n in &names {
+            let mesh = scene.get_part(n).map_err(|e| e.to_string())?;
+            let rig = rig_of(scene, n).map(|r| forma_rig::RigRef { skel: &r.skeleton, weights: &r.weights, clips: &r.clips });
+            parts.push(forma_rig::ScenePart { name: n, mesh, rig });
+        }
+        forma_rig::write_scene_skinned_glb(&parts, yup)
     }
 
     /// `"walk@0.25"` (seconds), `"walk@50%"` (fraction of the clip), `"walk"` (t = 0), `"rest"`.
@@ -235,7 +242,7 @@ pub fn export_bytes(scene: &Scene, ext: &str, part: Option<&str>) -> Result<Vec<
     forma_core::export::export_mesh_bytes(&mesh, ext)
 }
 
-/// Multi-part glTF scene export (a single rigged part exports skinned).
+/// Multi-part glTF scene export.
 #[cfg(not(feature = "rig"))]
 pub fn export_scene_glb(scene: &Scene, yup: bool) -> Result<Vec<u8>, String> {
     scene.export_scene_glb_bytes(yup).map_err(|e| e.to_string())

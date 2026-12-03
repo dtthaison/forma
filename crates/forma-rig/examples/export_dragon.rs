@@ -15,7 +15,7 @@ fn main() -> Result<(), String> {
 
     let mesh = sample::dragon_mesh(voxel)?;
     let skel = Skeleton::preset("dragon", &mesh, &Landmarks::default())?;
-    let weights = compute_weights(&mesh, &skel);
+    let weights = compute_weights(&mesh, &skel)?;
     let clips = Clip::presets(&skel, &AnimOptions::default());
     println!("mesh: {} verts, {} faces; skeleton: {} bones; clips: {}", mesh.verts.len(), mesh.faces.len(), skel.len(), clips.len());
     for b in &skel.bones {

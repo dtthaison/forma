@@ -60,6 +60,10 @@ pub struct Landmarks {
     pub foot_r: Option<Vec3>,
 }
 
+/// Most bones a skeleton may have. Skinning cost grows with bones x vertices, and glTF viewers
+/// handle skins of this size comfortably.
+pub const MAX_BONES: usize = 128;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Skeleton {
     pub bones: Vec<Bone>,
@@ -85,6 +89,9 @@ impl Skeleton {
     /// Unique non-empty names, finite coordinates, parent index smaller than the bone's own index
     /// (which also rules out cycles).
     pub fn validate(&self) -> Result<(), String> {
+        if self.bones.len() > MAX_BONES {
+            return Err(format!("too many bones: {} (the limit is {MAX_BONES})", self.bones.len()));
+        }
         let mut seen = HashSet::new();
         for (i, b) in self.bones.iter().enumerate() {
             if b.name.is_empty() {

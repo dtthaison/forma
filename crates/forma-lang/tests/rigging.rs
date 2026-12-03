@@ -152,3 +152,69 @@ fn rig_spec_topic_and_orientation_docs() {
     assert!(t.contains("rig(") && t.contains("anim(") && t.contains("+Z"));
     assert!(forma_lang::SPEC_PIPE.contains("rig("));
 }
+
+const PROP: &str = "\nprop = ball(0.15, at=(1.5,0,0.15), color=\"#33cc33\")\n";
+
+#[test]
+fn scene_glb_keeps_the_rig_next_to_a_static_prop() {
+    let (mut s, _) = run(&biped("  | rig(\"biped\") | anim(\"walk\") | anim(\"idle\")")).unwrap();
+    eval_script(&mut s, Dialect::Pipe, PROP).unwrap();
+    assert_eq!(s.part_names().len(), 2);
+    let bytes = rigging::export_scene_glb(&s, true).unwrap();
+    let g = gltf::Gltf::from_slice(&bytes).unwrap();
+    assert_eq!(g.skins().count(), 1, "the character stays skinned");
+    let names: Vec<_> = g.animations().map(|a| a.name().unwrap_or("").to_string()).collect();
+    assert_eq!(names, vec!["walk", "idle"]);
+    let mesh_nodes: Vec<_> = g.nodes().filter(|n| n.mesh().is_some()).collect();
+    assert_eq!(mesh_nodes.len(), 2);
+    let skinned: Vec<_> = mesh_nodes.iter().filter(|n| n.skin().is_some()).map(|n| n.name().unwrap().to_string()).collect();
+    assert_eq!(skinned, vec!["body"]);
+    let prop = mesh_nodes.iter().find(|n| n.name() == Some("prop")).expect("prop node");
+    for p in prop.mesh().unwrap().primitives() {
+        assert!(p.get(&gltf::Semantic::Joints(0)).is_none());
+    }
+    // Materials of both parts resolve (no index out of range).
+    let nmat = g.materials().count();
+    for p in g.meshes().flat_map(|m| m.primitives().collect::<Vec<_>>()) {
+        if let Some(i) = p.material().index() {
+            assert!(i < nmat);
+        }
+    }
+}
+
+#[test]
+fn scene_glb_with_two_rigged_parts_has_two_skins() {
+    let (mut s, _) = run(&biped("  | rig(\"biped\") | anim(\"walk\")")).unwrap();
+    let second = BIPED.replace("body =", "other =") + "  | rig(\"biped\") | anim(\"walk\")";
+    eval_script(&mut s, Dialect::Pipe, &second).unwrap();
+    let g = gltf::Gltf::from_slice(&rigging::export_scene_glb(&s, true).unwrap()).unwrap();
+    assert_eq!(g.skins().count(), 2);
+    let names: Vec<_> = g.animations().map(|a| a.name().unwrap_or("").to_string()).collect();
+    assert_eq!(names, vec!["body/walk", "other/walk"]);
+    // Each skin's joints are distinct nodes.
+    let sets: Vec<Vec<usize>> = g.skins().map(|sk| sk.joints().map(|j| j.index()).collect()).collect();
+    assert!(sets[0].iter().all(|j| !sets[1].contains(j)));
+}
+
+#[test]
+fn rollback_and_undo_restore_the_last_part() {
+    let (mut s, _) = run(&biped("  | rig(\"biped\") | anim(\"walk\")")).unwrap();
+    s.checkpoint("a");
+    eval_script(&mut s, Dialect::Pipe, PROP).unwrap();
+    assert_eq!(s.last_part_name(), Some("prop"));
+    s.rollback("a").unwrap();
+    assert_eq!(s.last_part_name(), Some("body"), "rollback restores the last-modified part");
+    assert!(rigging::has_rig(&s, None));
+    let g = gltf::Gltf::from_slice(&rigging::export_bytes(&s, "glb", None).unwrap()).unwrap();
+    assert_eq!(g.skins().count(), 1, "default glb export is still the skinned one");
+    // Undo the rollback: back to the prop being last.
+    s.undo().unwrap();
+    assert_eq!(s.last_part_name(), Some("prop"));
+}
+
+#[test]
+fn bone_op_stops_at_the_bone_limit_with_a_clear_error() {
+    let bones: String = (0..130).map(|i| format!(" | bone(\"b{i}\", (0,0,{:.3}), (0,0,{:.3}))", 0.5 + i as f64 * 0.005, 0.51 + i as f64 * 0.005)).collect();
+    let e = run(&format!("{BIPED}  | rig(\"custom\"){bones}")).unwrap_err();
+    assert!(e.contains("too many bones") && e.contains("128"), "{e}");
+}

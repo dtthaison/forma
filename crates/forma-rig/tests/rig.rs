@@ -11,7 +11,7 @@ struct Rigged {
 
 fn rig(mesh: PolyMesh, kind: &str) -> Rigged {
     let skel = Skeleton::preset(kind, &mesh, &Landmarks::default()).expect("preset");
-    let weights = compute_weights(&mesh, &skel);
+    let weights = compute_weights(&mesh, &skel).expect("weights");
     Rigged { mesh, skel, weights }
 }
 
@@ -197,7 +197,7 @@ fn dragon_weights_follow_anatomy() {
 #[test]
 fn weights_are_deterministic() {
     let r = dragon();
-    let again = compute_weights(&r.mesh, &r.skel);
+    let again = compute_weights(&r.mesh, &r.skel).unwrap();
     assert_eq!(again, r.weights);
 }
 
@@ -560,4 +560,85 @@ fn export_rejects_bad_input() {
     let glb = write_skinned_glb(&r.mesh, &r.skel, &r.weights, &[], true).unwrap();
     let (doc, _, _) = gltf::import_slice(&glb).unwrap();
     assert_eq!(doc.animations().count(), 0);
+}
+
+// ------------------------------------------------------------------ limits and degenerate input
+
+fn chain(n: usize) -> Skeleton {
+    let mut s = Skeleton::new();
+    let mut parent = None;
+    for i in 0..n {
+        let h = Vec3::new(0.0, 0.0, i as f64 * 0.01);
+        parent = Some(s.add_bone(&format!("b{i}"), h, h + Vec3::Z * 0.01, parent).unwrap());
+    }
+    s
+}
+
+#[test]
+fn bone_count_is_capped() {
+    let mut s = chain(MAX_BONES);
+    assert_eq!(s.len(), MAX_BONES);
+    let e = s.add_bone("one_more", Vec3::ZERO, Vec3::Z, None).unwrap_err();
+    assert!(e.contains("too many bones") && e.contains("128"), "{e}");
+    assert_eq!(s.len(), MAX_BONES, "the rejected bone is not kept");
+    // A skeleton edited past the cap through the public field is rejected by the skinner too.
+    let mut big = chain(MAX_BONES);
+    big.bones.push(Bone::new("extra", Vec3::ZERO, Vec3::Z, None));
+    let mesh = sample::biped_mesh(0.05).unwrap();
+    let e = compute_weights(&mesh, &big).unwrap_err();
+    assert!(e.contains("at most 128"), "{e}");
+    assert!(write_skinned_glb(&mesh, &big, &SkinWeights { joints: vec![], weights: vec![] }, &[], true).is_err());
+}
+
+#[test]
+fn skinning_work_is_guarded() {
+    let skel = chain(MAX_BONES);
+    let mut mesh = PolyMesh::new();
+    // Far more vertices than the budget allows for 128 bones; the guard fires before any work happens.
+    mesh.verts = vec![Vec3::ZERO; MAX_SKIN_WORK / MAX_BONES + 1];
+    let started = std::time::Instant::now();
+    let e = compute_weights(&mesh, &skel).unwrap_err();
+    assert!(e.contains("decimate"), "{e}");
+    assert!(started.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn empty_or_broken_meshes_are_errors_not_panics() {
+    let skel = chain(3);
+    let e = compute_weights(&PolyMesh::new(), &skel).unwrap_err();
+    assert!(e.contains("no vertices"), "{e}");
+    let mut nan = PolyMesh::new();
+    nan.verts = vec![Vec3::new(f64::NAN, 0.0, 0.0), Vec3::ZERO];
+    assert!(compute_weights(&nan, &skel).unwrap_err().contains("non-finite"));
+    // Nothing to bind to: an empty skeleton still gives well-formed (all root) weights, which the glTF
+    // writer then refuses.
+    let ok = compute_weights(&sample::biped_mesh(0.05).unwrap(), &Skeleton::new()).unwrap();
+    assert!(!ok.joints.is_empty());
+    // A mismatched weights count is rejected by the exporter.
+    let mesh = sample::biped_mesh(0.05).unwrap();
+    let skel = Skeleton::preset("biped", &mesh, &Landmarks::default()).unwrap();
+    let empty = SkinWeights { joints: vec![], weights: vec![] };
+    assert!(write_skinned_glb(&mesh, &skel, &empty, &[], true).is_err());
+}
+
+#[test]
+fn many_bones_keep_valid_four_influence_weights() {
+    // 100 bones along a biped: the streaming top-candidates selection still gives normalized weights
+    // over at most four existing joints, deterministically.
+    let mesh = sample::biped_mesh(0.04).unwrap();
+    let bb = mesh.aabb();
+    let mut s = Skeleton::new();
+    let mut parent = None;
+    for i in 0..100 {
+        let z0 = bb.min.z + (bb.max.z - bb.min.z) * i as f64 / 100.0;
+        let h = Vec3::new(0.0, 0.0, z0);
+        parent = Some(s.add_bone(&format!("s{i}"), h, h + Vec3::Z * 0.01, parent).unwrap());
+    }
+    let w = compute_weights(&mesh, &s).unwrap();
+    assert_eq!(w.joints.len(), mesh.verts.len());
+    for (j, ww) in w.joints.iter().zip(&w.weights) {
+        assert!(j.iter().all(|&x| (x as usize) < 100));
+        assert!((ww.iter().map(|&x| x as f64).sum::<f64>() - 1.0).abs() < 1e-4);
+    }
+    assert_eq!(w, compute_weights(&mesh, &s).unwrap());
 }

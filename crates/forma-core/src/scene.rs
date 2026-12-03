@@ -36,6 +36,7 @@ pub enum SceneError {
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PolyMesh>>,
     extras: BTreeMap<String, PartExtra>,
+    last_modified: Option<String>,
     op_counter: u32,
 }
 
@@ -206,6 +207,7 @@ impl Scene {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
             extras: self.extras.clone(),
+            last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
         });
         if self.undo_stack.len() > 64 {
@@ -224,6 +226,7 @@ impl Scene {
             SceneSnapshot {
                 parts: self.parts.clone(),
                 extras: self.extras.clone(),
+                last_modified: self.last_modified.clone(),
                 op_counter: self.op_counter,
             },
         );
@@ -238,6 +241,7 @@ impl Scene {
         self.push_undo();
         self.parts = snap.parts;
         self.extras = snap.extras;
+        self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         Ok(())
     }
@@ -246,6 +250,7 @@ impl Scene {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
         self.extras = snap.extras;
+        self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         Ok(())
     }
