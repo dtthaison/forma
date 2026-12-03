@@ -258,29 +258,10 @@ impl OrthoCam {
     }
 }
 
-/// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
-/// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
-pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
-    let bytes = render_quad_png_bytes(mesh, size)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
-}
+type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
 
-/// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
-pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
-    if mesh.faces.is_empty() || mesh.verts.is_empty() {
-        return Err("cannot render empty mesh".into());
-    }
-    let size = size.clamp(128, 2048);
-    let half = size / 2;
-    let mut fb = Framebuffer::new(size, size);
-
-    let bb = mesh.aabb();
-    let center = bb.center();
-    let radius = (bb.size().len() * 0.5).max(1e-4);
-
+/// Rasterize `mesh` once per view into `fb` (shared by the quad contact sheet and animation strips).
+fn render_views_into(fb: &mut Framebuffer, mesh: &PolyMesh, center: Vec3, radius: f64, views: &[ViewSpec<'_>]) {
     // Pre-extract triangles with normals & base colors
     let organic: Vec<bool> = mesh.faces.iter().map(|f| f.has_tag("organic")).collect();
     // Smooth (area-weighted) vertex normals, only accumulated from organic faces: voxel-scale facets of an
@@ -348,19 +329,7 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         }
     }
 
-    // 4 canonical engineering + studio views: Front (-Y -> +Y), Right (+X -> -X), Top (+Z -> -Z), Iso 3/4
-    let views: [(&str, OrthoCam, (i32, i32, i32, i32)); 4] = [
-        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
-        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
-        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
-        (
-            "ISO",
-            OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
-            (half as i32, half as i32, size as i32, size as i32),
-        ),
-    ];
-
-    for (label, cam, vp) in &views {
+    for (label, cam, vp) in views {
         let vpw = (vp.2 - vp.0) as f64;
         let vph = (vp.3 - vp.1) as f64;
         let scale = 0.42 * vpw.min(vph) / radius;
@@ -414,10 +383,49 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         }
 
         // Fast 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
-        apply_ssao_and_silhouettes(&mut fb, *vp);
+        apply_ssao_and_silhouettes(fb, *vp);
 
         fb.draw_label(vp.0 + 8, vp.1 + 8, label);
     }
+
+}
+
+/// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
+/// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
+pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
+    let bytes = render_quad_png_bytes(mesh, size)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
+/// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
+pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("cannot render empty mesh".into());
+    }
+    let size = size.clamp(128, 2048);
+    let half = size / 2;
+    let mut fb = Framebuffer::new(size, size);
+
+    let bb = mesh.aabb();
+    let center = bb.center();
+    let radius = (bb.size().len() * 0.5).max(1e-4);
+
+    // 4 canonical engineering + studio views: Front (-Y -> +Y), Right (+X -> -X), Top (+Z -> -Z), Iso 3/4
+    let views: [(&str, OrthoCam, (i32, i32, i32, i32)); 4] = [
+        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
+        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
+        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
+        (
+            "ISO",
+            OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
+            (half as i32, half as i32, size as i32, size as i32),
+        ),
+    ];
+
+    render_views_into(&mut fb, mesh, center, radius, &views);
 
     // Draw clean 1px quadrant crosshairs
     for x in 0..size as i32 {
@@ -428,6 +436,42 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     }
 
     Ok(encode_png_rgb(size as u32, size as u32, &fb.rgb))
+}
+
+/// Render `meshes` side by side (one square `cell`-pixel tile each, same camera and framing for every
+/// tile) into a single PNG: an animation strip. `view` is `front`, `right`, `top` or `iso`.
+pub fn render_strip_png_bytes(meshes: &[PolyMesh], cell: usize, view: &str) -> Result<Vec<u8>, String> {
+    if meshes.is_empty() || meshes.iter().any(|m| m.faces.is_empty() || m.verts.is_empty()) {
+        return Err("cannot render an empty mesh".into());
+    }
+    let (dir, up, label) = match view.trim().to_lowercase().as_str() {
+        "front" | "f" => (Vec3::new(0.0, 1.0, 0.0), Vec3::Z, "F"),
+        "right" | "side" | "r" => (Vec3::new(-1.0, 0.0, 0.0), Vec3::Z, "R"),
+        "top" | "t" => (Vec3::new(0.0, 0.0, -1.0), Vec3::Y, "T"),
+        "iso" | "" => (Vec3::new(-1.0, 1.0, -0.78), Vec3::Z, "ISO"),
+        other => return Err(format!("unknown view '{other}' (front, right, top, iso)")),
+    };
+    let cell = cell.clamp(96, 1024);
+    let n = meshes.len();
+    let mut bb = meshes[0].aabb();
+    for m in &meshes[1..] {
+        let b = m.aabb();
+        bb.include(b.min);
+        bb.include(b.max);
+    }
+    let center = bb.center();
+    let radius = (bb.size().len() * 0.5).max(1e-4);
+    let mut fb = Framebuffer::new(cell * n, cell);
+    for (i, m) in meshes.iter().enumerate() {
+        let vp = ((i * cell) as i32, 0, ((i + 1) * cell) as i32, cell as i32);
+        render_views_into(&mut fb, m, center, radius, &[(label, OrthoCam::from_dir(dir, up), vp)]);
+    }
+    for i in 1..n {
+        for y in 0..cell as i32 {
+            fb.set_px((i * cell) as i32, y, 196, 204, 218);
+        }
+    }
+    Ok(encode_png_rgb((cell * n) as u32, cell as u32, &fb.rgb))
 }
 
 /// Fast screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.

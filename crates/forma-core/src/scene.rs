@@ -10,6 +10,7 @@ use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,7 +35,20 @@ pub enum SceneError {
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PolyMesh>>,
+    extras: BTreeMap<String, PartExtra>,
     op_counter: u32,
+}
+
+/// Opaque per-part payload attached by higher layers (e.g. a skeleton + skin weights from `forma-rig`).
+/// forma-core never looks inside; it only keeps it in sync with the part: replacing or removing a part
+/// drops its extra, and snapshots / undo / rollback restore it together with the mesh.
+#[derive(Clone)]
+pub struct PartExtra(pub Arc<dyn Any + Send + Sync>);
+
+impl std::fmt::Debug for PartExtra {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PartExtra(..)")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +64,7 @@ pub struct Observation {
 #[derive(Debug, Clone)]
 pub struct Scene {
     parts: BTreeMap<String, Arc<PolyMesh>>,
+    extras: BTreeMap<String, PartExtra>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
@@ -73,6 +88,7 @@ impl Scene {
     pub fn new() -> Self {
         Self {
             parts: BTreeMap::new(),
+            extras: BTreeMap::new(),
             last_modified: None,
             snapshots: BTreeMap::new(),
             undo_stack: Vec::new(),
@@ -189,6 +205,7 @@ impl Scene {
     pub fn push_undo(&mut self) {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
+            extras: self.extras.clone(),
             op_counter: self.op_counter,
         });
         if self.undo_stack.len() > 64 {
@@ -206,6 +223,7 @@ impl Scene {
             name.to_string(),
             SceneSnapshot {
                 parts: self.parts.clone(),
+                extras: self.extras.clone(),
                 op_counter: self.op_counter,
             },
         );
@@ -219,6 +237,7 @@ impl Scene {
             .ok_or_else(|| SceneError::UnknownCheckpoint(name.to_string()))?;
         self.push_undo();
         self.parts = snap.parts;
+        self.extras = snap.extras;
         self.op_counter = snap.op_counter;
         Ok(())
     }
@@ -226,6 +245,7 @@ impl Scene {
     pub fn undo(&mut self) -> Result<(), SceneError> {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
+        self.extras = snap.extras;
         self.op_counter = snap.op_counter;
         Ok(())
     }
@@ -280,8 +300,30 @@ impl Scene {
             }
         }
         self.last_modified = Some(name.clone());
+        // A new mesh invalidates anything derived from the old one (skin weights, ...).
+        self.extras.remove(&name);
         self.parts.insert(name, Arc::new(mesh));
         Ok(inv)
+    }
+
+    /// Attach an opaque payload to an existing part (replaces a previous one). Cleared by the next
+    /// `set_part`/`remove_part` of that part.
+    pub fn set_part_extra(&mut self, part: &str, extra: Arc<dyn Any + Send + Sync>) -> Result<(), SceneError> {
+        if !self.parts.contains_key(part) {
+            return Err(SceneError::UnknownPart(part.to_string(), self.part_list_str()));
+        }
+        self.extras.insert(part.to_string(), PartExtra(extra));
+        Ok(())
+    }
+
+    /// The opaque payload attached to `part`, if any.
+    pub fn part_extra(&self, part: &str) -> Option<&Arc<dyn Any + Send + Sync>> {
+        self.extras.get(part).map(|e| &e.0)
+    }
+
+    /// Names of the parts that carry an extra payload.
+    pub fn part_extra_names(&self) -> Vec<String> {
+        self.extras.keys().cloned().collect()
     }
 
     pub fn last_part_name(&self) -> Option<&str> {
@@ -289,6 +331,7 @@ impl Scene {
     }
 
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
+        self.extras.remove(name);
         self.parts
             .remove(name)
             .map(|_| ())
@@ -410,6 +453,7 @@ impl Scene {
         let inv = self.set_part(target, res)?;
         if !keep_other && target != other {
             self.parts.remove(other);
+            self.extras.remove(other);
         }
         Ok(inv)
     }
