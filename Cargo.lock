@@ -103,6 +103,8 @@ name = "forma-lang"
 version = "0.4.2"
 dependencies = [
  "forma-core",
+ "forma-rig",
+ "gltf",
  "serde",
  "serde_json",
 ]

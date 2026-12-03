@@ -42,6 +42,7 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
              | "pattern_linear" | "pattern_radial" | "array" | "radial"
              | "mat" | "material" | "color" | "paint"
              | "blend" | "carve" | "overlap" | "mesh" | "voxelize"
+             | "decimate" | "smooth" | "flat" | "rig" | "anim" | "bone"
 
 selector-kw ::= "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_rim"
               | "rim" | "sharp" | "boundary" | "all"
@@ -55,6 +56,8 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "dist" | "amt" | "depth" | "levels" | "union" | "mode" | "val" | "gap"
              | "name" | "color" | "metallic" | "roughness" | "tag" | "other" | "base"
              | "k" | "voxel" | "a" | "b" | "ra" | "rb" | "ry" | "round" | "radius" | "pts"
+             | "tail_tip" | "head" | "hips" | "wing_tip_l" | "wing_tip_r" | "hand_l" | "hand_r"
+             | "foot_l" | "foot_r" | "amplitude" | "parent" | "tail" | "kind" | "ratio" | "angle"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*

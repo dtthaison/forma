@@ -15,6 +15,8 @@ use forma_core::{PolyMesh, Scene};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
+mod rig_ops;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Ident(String),
@@ -427,6 +429,9 @@ struct Parser<'a> {
     /// SDF variables in assignment order; the ones never used afterwards become parts at the end.
     sdf_order: Vec<String>,
     sdf_used: HashSet<String>,
+    /// A rig assembled by `| rig(..) | anim(..)` in the statement being evaluated.
+    #[cfg(feature = "rig")]
+    pending_rig: Option<crate::rigging::PendingRig>,
 }
 
 impl<'a> Parser<'a> {
@@ -514,21 +519,26 @@ impl<'a> Parser<'a> {
             if self.pos + 1 < self.toks.len() && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
                 self.bump(); // ident
                 self.bump(); // '='
+                self.clear_pending_rig();
                 let val = self.parse_pipe()?;
                 if let Val::Mesh(ref m) = val {
                     self.scene.set_part(name.clone(), m.clone()).map_err(|e| e.to_string())?;
+                    self.attach_pending_rig(&name, m)?;
                 }
+                self.clear_pending_rig();
                 self.note_sdf_binding(&name, &val);
                 self.vars.insert(name, val);
                 return Ok(());
             }
         }
+        self.clear_pending_rig();
         let val = self.parse_pipe()?;
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
         match val {
             Val::Mesh(m) => {
                 if self.scene.part_names().is_empty() {
-                    self.scene.set_part("result", m).map_err(|e| e.to_string())?;
+                    self.scene.set_part("result", m.clone()).map_err(|e| e.to_string())?;
+                    self.attach_pending_rig("result", &m)?;
                 }
             }
             Val::Sdf(_) => {
@@ -539,7 +549,18 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
+        self.clear_pending_rig();
         Ok(())
+    }
+
+    fn clear_pending_rig(&mut self) {
+        #[cfg(feature = "rig")]
+        if self.pending_rig.take().is_some() {
+            let line = self.line();
+            self.scene.push_warning(format!(
+                "line {line}: rig() was not assigned to a name (`name = shape | rig(..)`), so it was dropped"
+            ));
+        }
     }
 
     fn parse_pipe(&mut self) -> Result<Val, String> {
@@ -827,7 +848,7 @@ impl<'a> Parser<'a> {
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
             | "mat" | "material" | "color"
-            | "paint"
+            | "paint" | "rig" | "anim" | "bone"
             | "blend" | "carve" | "overlap" | "mesh" | "voxelize" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target shape as first argument (or use `shape | {name}(...)`)"));
@@ -1139,6 +1160,10 @@ impl<'a> Parser<'a> {
         line: usize,
         mesh_ctx: &str,
     ) -> Result<Val, String> {
+        if rig_ops::RIG_OPS.contains(&op_name) {
+            return self.apply_rig_op(base, op_name, pos, kw, line);
+        }
+        self.drop_rig_for(op_name, line);
         const SDF_OPS: &[&str] = &[
             "blend", "carve", "overlap", "translate", "move", "rotate", "rot", "scale", "mirror", "mesh", "voxelize",
             "paint",
@@ -1725,6 +1750,8 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         vars: HashMap::new(),
         sdf_order: Vec::new(),
         sdf_used: HashSet::new(),
+        #[cfg(feature = "rig")]
+        pending_rig: None,
     };
     p.run()
 }

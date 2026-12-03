@@ -7,6 +7,7 @@
 
 pub mod compact;
 pub mod pipeline;
+pub mod rigging;
 
 use forma_core::{Observation, Scene};
 use std::collections::BTreeMap;
@@ -73,8 +74,8 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up meters, watertight 3D):
 `name = expr | op | op` (multi-line `|`, math `+ - * / sqrt sin cos pi`, last assigned part exports).
 Primitives (`at=(x,y,z)` or `[(x,y,z),...]`; `z0=Z` sets bottom):
-- `box(sx,sy,sz, at=, z0=)` | `cyl(r,h, segs=32, axis=z, at=, z0=)` (`segs=6`: verts k*60deg)
-- `cone(r0,r1,h)` | `sphere(r)` | `torus(R,r)` | `revolve([(r,z),...], segs=32)` (auto-closes r=0)
+- `box(sx,sy,sz, at=, z0=)` | `cyl(r,h, segs=32, axis=z, at=, z0=)` 
+- `cone(r0,r1,h)` | `sphere(r)` | `torus(R,r)` | `revolve([(r,z),...], segs=32)` 
 - `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | `tube([(x,y,z),...], r=0.08)`
 - `extrude2d([(x,y),...], z0, z1, holes=)` | `pipe(ro,ri,h)` | `loft([(z,[(x,y),...]),...])` | `thread(r0,r1,pitch,turns)`
 Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
@@ -83,8 +84,9 @@ Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
 - `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(sx,sy,sz)` | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
 - `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
 Organic (SDF, smooth watertight creatures): `ball(r)` `ellipsoid(rx,ry,rz)` `capsule(a,b,r)` `rcone(a,b,ra,rb)` `rbox(w,d,h,round)` `limb(pts|bezier,r0,r1)` `slab(pts2d,thickness,round)` (+`at=` `rot=` `color=(r,g,b)`) | paint: `| paint((r,g,b))`
-- `blend(o,k=0.1)` | `carve(o,k=0.05)` | `overlap(o,k)` | `mirror(x)` (build the +x side) | `move`/`rot`/`scale` (uniform) | `mesh(voxel=0)` (auto when used as a part)
-More: `inspect(topic="deform|curves|uv|remesh|scene|organic")`"#;
+- `blend(o,k=0.1)` | `carve(o,k=0.05)` | `overlap(o,k)` | `mirror(x)` | `move`/`rot`/`scale` (uniform) | `mesh(voxel=0)`
+Rig (last): `| rig("dragon"|"biped"|"quadruped") | anim("all")` -> skinned .glb.
+More: `inspect(topic="deform|curves|uv|remesh|scene|organic|rig")`"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
@@ -119,6 +121,14 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Forma-Pipe // Multi-Object glTF Scene Graph:\n\
              - Pass `scene: true` to MCP `export` or `--scene` to `forma eval --out scene.glb` to export all named parts as separate glTF 2.0 nodes with shared Arc<PolyMesh> instancing."
         ),
+        "rig" | "rigging" | "anim" | "animation" => Ok(
+            "Forma-Pipe // Rigging & animation (skinned, animated .glb):\n\
+             - `part | rig(\"dragon\"|\"biped\"|\"quadruped\", tail_tip=(x,y,z), head=, hips=, wing_tip_l=, wing_tip_r=, hand_l=, hand_r=, foot_l=, foot_r=)` fits a skeleton preset to the mesh and computes skin weights (landmarks are optional: omit them and they are detected; give `tail_tip` for a curled tail). An SDF is meshed first. `rig(\"custom\")` + `| bone(name, head=(x,y,z), tail=(x,y,z), parent=\"name\")` builds your own skeleton (parents first)\n\
+             - `| anim(\"idle\"|\"walk\"|\"wing_flap\"|\"tail_sway\"|\"look_around\"|\"jump\"|\"all\", amplitude=1.0, name=\"..\")` adds procedural clips (repeatable; needs `rig` before it; `name=` renames a single clip). `\"all\"` adds every clip the preset supports (about 6 for a dragon).\n\
+             - Order: rig/anim go LAST. Any other mesh op after `rig` (decimate, smooth, move, mat, ...) drops the rig with a warning, and re-assigning the part clears it. Use `| decimate(faces=6000) | smooth(40)` first for a light mesh\n\
+             - Export: `.glb` of a rigged part (`forma eval --out x.glb`, MCP `export`) is skinned+animated with materials; `.stl/.obj/.3mf` stay static. A multi-part `--scene` export is static unless the scene is just the one rigged part\n\
+             - Preview: CLI `forma render --pose walk@25% --out p.png` (or `--anim-sheet walk` for a 4-frame strip; no pose in MCP). Convention: Z-up, character faces -Y, `.L` bones on +X; the glb is Y-up and the character faces +Z (glTF front)"
+        ),
         "organic" | "sdf" | "character" => Ok(
             "Forma-Pipe // Organic shapes (SDF) for characters & creatures:\n\
              - Shapes (Z-up m, optional `at=(x,y,z)`, `rot=(rx,ry,rz)`): `ball(r)` | `ellipsoid(rx,ry,rz)` | `capsule((x,y,z),(x,y,z),r)` | `rcone(a,b,ra,rb)` (tapered capsule) | `rbox(w,d,h,round)` | `limb(points_or_bezier, r0, r1)` (radius tapers along the polyline) | `slab([(u,v),...], thickness, round=0)` (2D polygon in the local XY plane extruded along Z with rounded edges: wing membranes, fins, ears, frills; give concave notches for scalloped edges, or `carve(ball(..))` them)\n\
@@ -128,7 +138,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `mesh(voxel=0)` -> watertight quad mesh (default voxel = size/64; 0.005-0.01 for fine detail, grid capped at ~150 cells); an SDF assigned to a name that is never used again becomes a part automatically, and any mesh op (decimate, mat, smooth, cut...) meshes it first\n\
              - Tips: k about 0.05-0.3 of the part size; finish with `| mesh(voxel=0.01) | decimate(0.5) | align_z0()` for a game-ready, ground-sitting mesh; for a ~4k-triangle game asset use `| mesh(voxel=0.008) | decimate(faces=4000) | smooth(40)` (watertight, NM=0, colours kept); keep thin slabs >= 2-3 voxels thick"
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, organic)")),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, organic, rig)")),
     }
 }
 
