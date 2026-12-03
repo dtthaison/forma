@@ -30,6 +30,26 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 
 ---
 
+## Characters (fork feature)
+
+Model a creature from smooth SDF shapes (`ball`, `capsule`, `limb`, `slab`, `blend`, `carve`, per-shape colours), then rig and animate it in the same pipe. The `.glb` comes out skinned, animated and coloured, ready for Godot, Unity, three.js or Blender.
+
+<p align="center">
+  <img src="assets/characters_dragon.png" alt="Colored SDF dragon rendered by Forma" width="70%" />
+</p>
+
+```
+dragon = ball(0.36, at=(0,0,0.6), color="#1f9a8a") | blend(ball(0.27, at=(0,-0.1,1.0), color="#1f9a8a"), k=0.12)
+  | blend(limb([(0,0.3,0.3),(0.3,0.45,0.2),(0.4,0.3,0.35)], 0.1, 0.02, color="#1f9a8a"), k=0.08)
+  | mesh(voxel=0.01) | align_z0() | decimate(faces=6000) | smooth(40)
+  | rig("dragon", tail_tip=(0.4, 0.3, 0.35))   # skeleton + skin weights fitted to the mesh
+  | anim("all")                                # idle, tail_sway, wing_flap, walk, look_around, jump
+```
+
+`forma eval --out dragon.glb dragon.forma` writes the skinned `.glb`; `forma render --pose walk@25% --out walk.png dragon.forma` (or `--anim-sheet walk`) previews a pose. See `examples/characters/dragon_animated.forma` and the "Rigging & animation" section of `SKILL.md`.
+
+---
+
 ## Quickstart
 
 ### Option 1 — Zero-Install via npm (Cross-Platform WASM)

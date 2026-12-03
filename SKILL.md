@@ -166,6 +166,26 @@ Tips:
 - Two separate 1-voxel specks usually mean a shape floating inside a carved cavity: overlap it with the cavity wall.
 - `scale` on SDFs is uniform only; use `ellipsoid`/`rbox` radii for non-uniform shapes.
 
+### Rigging & animation — skinned, animated `.glb` for game engines
+
+Put `rig(..)` and `anim(..)` at the very end of the pipe of a character (a part from SDFs or any watertight mesh):
+
+```
+dragon = ... | mesh(voxel=0.008) | align_z0() | decimate(faces=6000) | smooth(40)
+  | rig("dragon")          # or "biped" | "quadruped"; landmarks optional: tail_tip=(x,y,z), head=, hips=, wing_tip_l=, wing_tip_r=, hand_l=, foot_l=, ...
+  | anim("all")            # idle, tail_sway, wing_flap, walk, look_around, jump
+  | anim("walk", amplitude=1.5, name="walk_big")   # repeatable; amplitude 0..3
+```
+
+- `rig` fits a skeleton preset (dragon 27 bones, biped, quadruped) to the mesh and computes skin weights (surface-distance, max 4 influences). Pass `tail_tip=(x,y,z)` when the tail curls so the tail chain follows it. `rig("custom")` + `| bone("name", head=(x,y,z), tail=(x,y,z), parent="other")` builds your own skeleton (parents first).
+- `anim(kind)` adds procedural clips and needs `rig` before it (error otherwise). Clip names: `idle`, `tail_sway`, `wing_flap`, `walk`, `look_around`, `jump` (loops, 30 fps); `name=` renames one clip.
+- **Order rule:** rig/anim must come after the last mesh op. Any mesh op after `rig` (`move`, `decimate`, `smooth`, `mat`, ...) drops the rig and reports a warning; re-assigning the part later also clears it. Use a light mesh (`decimate(faces=6000)`): weights cost time per vertex.
+- Export: `forma eval --out dragon.glb script.forma` (or MCP `export` to `.glb`) writes the skinned, animated file with materials and the part name. `.stl/.obj/.3mf/.step` stay static. A multi-part scene export is static unless the scene is just that one rigged part.
+- Preview: `forma render --pose walk@25% --out p.png script.forma` (`clip@seconds` or `clip@percent`), or `--anim-sheet walk` for a 4-frame strip, optionally `--view front|right|top|iso`. MCP has no pose parameter (tool-schema budget): export a `.glb` and view it elsewhere.
+- **Orientation:** Forma is Z-up metres and the character faces -Y, `.L` bones on +X, `.R` on -X. The `.glb` is glTF Y-up: (x, y, z) becomes (x, z, -y), so the character stands on Y=0 facing **+Z** (the glTF front), left side on +X, 1 unit = 1 m, root bone `hips` with the skin on a node named after the part. Clips are glTF animations on the joint nodes.
+- Import: **three.js** `GLTFLoader` then `new AnimationMixer(gltf.scene).clipAction(THREE.AnimationClip.findByName(gltf.animations, "walk")).play()` (use `SkeletonUtils.clone` for copies). **Godot 4** imports the `.glb` as a scene with a Skeleton3D and an AnimationPlayer (Godot's forward is -Z, so rotate the instance 180 degrees about Y or set the import root). **Unity** reads the `.glb` through the glTFast package (Unity's forward is +Z, so the character faces forward as imported). **Blender** File > Import > glTF 2.0 keeps armature + actions; each clip is an Action (push down to NLA to keep all).
+- Check the result with a glTF validator (expect 0 errors, 0 warnings) and, when it looks torn in a pose, give `tail_tip=` or reduce `amplitude`.
+
 ---
 
 ## 5. Troubleshooting & Best Practices
