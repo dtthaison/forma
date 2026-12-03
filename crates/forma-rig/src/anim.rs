@@ -1,0 +1,460 @@
+//! Animation clips, procedural presets, forward kinematics and linear blend skinning.
+//!
+//! Every bone's bind rotation is the identity, so a track's quaternion is a rotation about the bone's
+//! head expressed in world-aligned axes (Z-up, the character faces -Y):
+//! rotation about +X pitches the top of the body towards -Y (forward), about +Y rolls (the +X side
+//! goes down), about +Z yaws towards +X (the character's left).
+
+use crate::quat::Quat;
+use crate::skeleton::Skeleton;
+use crate::skin::SkinWeights;
+use forma_core::math::Vec3;
+use forma_core::mesh::PolyMesh;
+use serde::{Deserialize, Serialize};
+use std::f64::consts::TAU;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    /// Name of the animated bone (looked up in the skeleton; missing bones are ignored).
+    pub bone: String,
+    /// `(time in seconds, local rotation)`, strictly increasing times.
+    pub keys: Vec<(f64, Quat)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    pub name: String,
+    pub duration: f64,
+    pub fps: f64,
+    pub tracks: Vec<Track>,
+    /// Optional translation offset of the root bone (`bones[0]`), meters, Z-up, added to its bind
+    /// position. `(time, offset)`.
+    pub root_translation: Option<Vec<(f64, Vec3)>>,
+}
+
+/// Parameters shared by the procedural presets.
+#[derive(Debug, Clone, Copy)]
+pub struct AnimOptions {
+    /// Scales every angle and displacement (1.0 = default; 0.0 = no motion).
+    pub amplitude: f64,
+    /// Key rate; keys are placed at `i / fps`.
+    pub fps: f64,
+}
+
+impl Default for AnimOptions {
+    fn default() -> Self {
+        Self { amplitude: 1.0, fps: 30.0 }
+    }
+}
+
+/// A sampled pose: one local rotation per bone and an offset of the root bone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pose {
+    pub rotations: Vec<Quat>,
+    pub root_offset: Vec3,
+}
+
+impl Pose {
+    pub fn rest(skel: &Skeleton) -> Self {
+        Self { rotations: vec![Quat::IDENTITY; skel.bones.len()], root_offset: Vec3::ZERO }
+    }
+}
+
+impl Clip {
+    pub fn new(name: &str, duration: f64, fps: f64) -> Self {
+        Self { name: name.to_string(), duration, fps, tracks: Vec::new(), root_translation: None }
+    }
+
+    /// True when every track (and the root translation) ends on the key it starts with.
+    pub fn is_loopable(&self) -> bool {
+        let rot_ok = self.tracks.iter().all(|t| match (t.keys.first(), t.keys.last()) {
+            (Some(a), Some(b)) => a.1 == b.1 && (b.0 - self.duration).abs() < 1e-9 && a.0.abs() < 1e-12,
+            _ => false,
+        });
+        let root_ok = match &self.root_translation {
+            Some(k) => match (k.first(), k.last()) {
+                (Some(a), Some(b)) => a.1 == b.1 && (b.0 - self.duration).abs() < 1e-9,
+                _ => false,
+            },
+            None => true,
+        };
+        rot_ok && root_ok
+    }
+
+    /// Sample every track at time `t` (clamped to `0..=duration`).
+    pub fn sample(&self, skel: &Skeleton, t: f64) -> Pose {
+        let mut pose = Pose::rest(skel);
+        let t = t.clamp(0.0, self.duration.max(0.0));
+        for tr in &self.tracks {
+            if let Some(i) = skel.index_of(&tr.bone) {
+                pose.rotations[i] = sample_rot(&tr.keys, t);
+            }
+        }
+        if let Some(rt) = &self.root_translation {
+            pose.root_offset = sample_vec(rt, t);
+        }
+        pose
+    }
+
+    /// Procedural presets: idle, tail_sway, wing_flap, walk, look_around, jump. Clips that would have
+    /// no tracks for this skeleton (e.g. wing_flap on a biped) are left out.
+    pub fn presets(skel: &Skeleton, opt: &AnimOptions) -> Vec<Clip> {
+        [
+            Self::idle(skel, opt),
+            Self::tail_sway(skel, opt),
+            Self::wing_flap(skel, opt),
+            Self::walk(skel, opt),
+            Self::look_around(skel, opt),
+            Self::jump(skel, opt),
+        ]
+        .into_iter()
+        .filter(|c| !c.tracks.is_empty())
+        .collect()
+    }
+}
+
+fn sample_rot(keys: &[(f64, Quat)], t: f64) -> Quat {
+    match keys.len() {
+        0 => return Quat::IDENTITY,
+        1 => return keys[0].1,
+        _ => {}
+    }
+    if t <= keys[0].0 {
+        return keys[0].1;
+    }
+    if t >= keys[keys.len() - 1].0 {
+        return keys[keys.len() - 1].1;
+    }
+    let i = keys.partition_point(|k| k.0 <= t).max(1) - 1;
+    let (a, b) = (keys[i], keys[i + 1]);
+    let u = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 0.0 };
+    a.1.slerp(b.1, u)
+}
+
+fn sample_vec(keys: &[(f64, Vec3)], t: f64) -> Vec3 {
+    match keys.len() {
+        0 => return Vec3::ZERO,
+        1 => return keys[0].1,
+        _ => {}
+    }
+    if t <= keys[0].0 {
+        return keys[0].1;
+    }
+    if t >= keys[keys.len() - 1].0 {
+        return keys[keys.len() - 1].1;
+    }
+    let i = keys.partition_point(|k| k.0 <= t).max(1) - 1;
+    let (a, b) = (keys[i], keys[i + 1]);
+    let u = if b.0 > a.0 { (t - a.0) / (b.0 - a.0) } else { 0.0 };
+    a.1.lerp(b.1, u)
+}
+
+// ---------------------------------------------------------------------------------------------
+// forward kinematics and linear blend skinning
+// ---------------------------------------------------------------------------------------------
+
+/// World transform of every joint: `(rotation, pivot position)`.
+pub fn world_transforms(skel: &Skeleton, pose: &Pose) -> Vec<(Quat, Vec3)> {
+    let mut out: Vec<(Quat, Vec3)> = Vec::with_capacity(skel.bones.len());
+    for (i, b) in skel.bones.iter().enumerate() {
+        let q = pose.rotations.get(i).copied().unwrap_or(Quat::IDENTITY);
+        let (rw, tw) = match b.parent {
+            Some(p) => {
+                let (pr, pt) = out[p];
+                let off = b.head - skel.bones[p].head;
+                (pr * q, pt + pr.rotate(off))
+            }
+            None => (q, b.head + if i == 0 { pose.root_offset } else { Vec3::ZERO }),
+        };
+        out.push((rw, tw));
+    }
+    out
+}
+
+/// Linear blend skinning of `mesh` with `clip` sampled at time `t`.
+pub fn pose_mesh(mesh: &PolyMesh, skel: &Skeleton, weights: &SkinWeights, clip: &Clip, t: f64) -> PolyMesh {
+    pose_mesh_with(mesh, skel, weights, &clip.sample(skel, t))
+}
+
+pub fn pose_mesh_with(mesh: &PolyMesh, skel: &Skeleton, weights: &SkinWeights, pose: &Pose) -> PolyMesh {
+    let xf = world_transforms(skel, pose);
+    let mut out = mesh.clone();
+    for (vi, v) in mesh.verts.iter().enumerate() {
+        let (Some(js), Some(ws)) = (weights.joints.get(vi), weights.weights.get(vi)) else {
+            continue;
+        };
+        let mut acc = Vec3::ZERO;
+        let mut total = 0.0;
+        for k in 0..4 {
+            let w = ws[k] as f64;
+            if w <= 0.0 {
+                continue;
+            }
+            let j = js[k] as usize;
+            let (r, tw) = xf[j];
+            acc += (r.rotate(*v - skel.bones[j].head) + tw) * w;
+            total += w;
+        }
+        if total > 0.0 {
+            out.verts[vi] = acc / total;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// preset generation
+// ---------------------------------------------------------------------------------------------
+
+struct Gen<'a> {
+    skel: &'a Skeleton,
+    clip: Clip,
+    n: usize,
+    /// Rough character height, used to scale root displacements.
+    hs: f64,
+    amp: f64,
+}
+
+impl<'a> Gen<'a> {
+    fn new(skel: &'a Skeleton, name: &str, duration: f64, opt: &AnimOptions) -> Self {
+        let fps = opt.fps.max(1.0);
+        let n = ((duration * fps).round() as usize).max(4);
+        let hs = skel.extent().size().z.max(1e-6);
+        Gen { skel, clip: Clip::new(name, duration, fps), n, hs, amp: opt.amplitude }
+    }
+
+    fn keys<T: Copy>(&self, f: impl Fn(f64) -> T) -> Vec<(f64, T)> {
+        let first = f(0.0);
+        (0..=self.n)
+            .map(|i| {
+                let ph = i as f64 / self.n as f64;
+                (self.clip.duration * ph, if i == self.n { first } else { f(ph) })
+            })
+            .collect()
+    }
+
+    /// Add a rotation track for `name` if the bone exists. `f` maps loop phase 0..1 to a rotation.
+    fn bone(&mut self, name: &str, f: impl Fn(f64) -> Quat) {
+        if self.skel.index_of(name).is_none() {
+            return;
+        }
+        let mut keys = self.keys(|p| f(p).normalized());
+        for i in 1..keys.len() {
+            if keys[i - 1].1.dot(keys[i].1) < 0.0 {
+                keys[i].1 = keys[i].1.negated();
+            }
+        }
+        // keep exact loopability even after sign fixing
+        let first = keys[0].1;
+        let last = keys.len() - 1;
+        if keys[last].1 != first {
+            keys[last].1 = first;
+        }
+        if keys.iter().all(|k| k.1.is_identity(1e-12)) {
+            return;
+        }
+        self.clip.tracks.push(Track { bone: name.to_string(), keys });
+    }
+
+    fn root(&mut self, f: impl Fn(f64) -> Vec3) {
+        if self.skel.is_empty() {
+            return;
+        }
+        self.clip.root_translation = Some(self.keys(f));
+    }
+
+    fn finish(self) -> Clip {
+        self.clip
+    }
+
+    fn tail_names(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        let mut i = 1;
+        while self.skel.index_of(&format!("tail_{i}")).is_some() {
+            v.push(format!("tail_{i}"));
+            i += 1;
+        }
+        v
+    }
+}
+
+fn pitch(deg: f64) -> Quat {
+    Quat::from_euler_deg(deg, 0.0, 0.0)
+}
+fn roll(deg: f64) -> Quat {
+    Quat::from_euler_deg(0.0, deg, 0.0)
+}
+fn yaw(deg: f64) -> Quat {
+    Quat::from_euler_deg(0.0, 0.0, deg)
+}
+fn sn(ph: f64, mult: f64, lag: f64) -> f64 {
+    (TAU * mult * ph - lag).sin()
+}
+
+fn smooth(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Piecewise smoothstep through `(phase, value)` keys (phases ascending, 0..=1).
+fn keyed(table: &[(f64, f64)], ph: f64) -> f64 {
+    if table.is_empty() {
+        return 0.0;
+    }
+    if ph <= table[0].0 {
+        return table[0].1;
+    }
+    for w in table.windows(2) {
+        if ph <= w[1].0 {
+            let u = (ph - w[0].0) / (w[1].0 - w[0].0).max(1e-9);
+            return w[0].1 + (w[1].1 - w[0].1) * smooth(u);
+        }
+    }
+    table[table.len() - 1].1
+}
+
+impl Clip {
+    /// Breathing through the spine and chest, a slight head bob, a lazy tail sway, 3 s loop.
+    pub fn idle(skel: &Skeleton, opt: &AnimOptions) -> Clip {
+        let mut g = Gen::new(skel, "idle", 3.0, opt);
+        let a = g.amp;
+        g.bone("spine_1", |p| pitch(-0.8 * a * sn(p, 1.0, 0.0)));
+        g.bone("spine_2", |p| pitch(-1.2 * a * sn(p, 1.0, 0.3)));
+        g.bone("chest", |p| pitch(-1.8 * a * sn(p, 1.0, 0.6)));
+        g.bone("neck", |p| pitch(1.2 * a * sn(p, 1.0, 1.0)));
+        g.bone("head", |p| pitch(2.0 * a * sn(p, 1.0, 1.5)) * yaw(1.5 * a * sn(p, 2.0, 0.4)));
+        for (i, name) in g.tail_names().into_iter().enumerate() {
+            let k = i as f64 + 1.0;
+            g.bone(&name, move |p| yaw(a * (3.0 + 1.0 * k) * sn(p, 1.0, 0.7 * k)) * pitch(a * 1.2 * sn(p, 1.0, 0.7 * k - 1.0)));
+        }
+        for (sf, s) in [(".L", 1.0), (".R", -1.0)] {
+            g.bone(&format!("wing_root{sf}"), move |p| roll(-s * 2.0 * a * sn(p, 1.0, 0.5)));
+            g.bone(&format!("wing_1{sf}"), move |p| roll(-s * 2.5 * a * sn(p, 1.0, 0.9)));
+            g.bone(&format!("upper_arm{sf}"), move |p| pitch(1.5 * a * sn(p, 1.0, 0.8)) * roll(-s * 1.0 * a * sn(p, 1.0, 0.2)));
+        }
+        let z = 0.004 * g.hs * a;
+        g.root(move |p| Vec3::new(0.0, 0.0, z * sn(p, 1.0, 0.0)));
+        g.finish()
+    }
+
+    /// Travelling wave down the tail, growing towards the tip, 2 s loop.
+    pub fn tail_sway(skel: &Skeleton, opt: &AnimOptions) -> Clip {
+        let mut g = Gen::new(skel, "tail_sway", 2.0, opt);
+        if g.tail_names().is_empty() {
+            return g.finish();
+        }
+        let a = g.amp;
+        for (i, name) in g.tail_names().into_iter().enumerate() {
+            let k = i as f64 + 1.0;
+            g.bone(&name, move |p| {
+                yaw(a * (7.0 + 2.5 * k) * sn(p, 1.0, 0.6 * k)) * pitch(a * 2.5 * sn(p, 2.0, 0.6 * k))
+            });
+        }
+        g.bone("hips", |p| yaw(-1.5 * a * sn(p, 1.0, 0.0)));
+        g.finish()
+    }
+
+    /// Flap both wings once per 0.8 s with a lag down the wing, body bobbing against the downstroke.
+    pub fn wing_flap(skel: &Skeleton, opt: &AnimOptions) -> Clip {
+        let mut g = Gen::new(skel, "wing_flap", 0.8, opt);
+        if skel.index_of("wing_root.L").is_none() && skel.index_of("wing_root.R").is_none() {
+            return g.finish();
+        }
+        let a = g.amp;
+        for (sf, s) in [(".L", 1.0), (".R", -1.0)] {
+            // positive = tip up; +X wing goes up with a negative rotation about Y.
+            g.bone(&format!("wing_root{sf}"), move |p| roll(-s * a * 35.0 * sn(p, 1.0, 0.0)));
+            g.bone(&format!("wing_1{sf}"), move |p| roll(-s * a * 25.0 * sn(p, 1.0, 0.7)));
+            g.bone(&format!("wing_2{sf}"), move |p| roll(-s * a * 20.0 * sn(p, 1.0, 1.4)));
+        }
+        g.bone("chest", |p| pitch(-2.0 * a * sn(p, 1.0, 0.3)));
+        for (i, name) in g.tail_names().into_iter().enumerate() {
+            let k = i as f64 + 1.0;
+            g.bone(&name, move |p| pitch(-3.0 * a * sn(p, 1.0, 0.4 * k - 0.3)));
+        }
+        let z = 0.015 * g.hs * a;
+        g.root(move |p| Vec3::new(0.0, 0.0, -z * sn(p, 1.0, 0.0)));
+        g.finish()
+    }
+
+    /// Walk cycle, 1 s: leg swing with knee flex, counter-swinging arms, hip/chest twist, root bob.
+    pub fn walk(skel: &Skeleton, opt: &AnimOptions) -> Clip {
+        let mut g = Gen::new(skel, "walk", 1.0, opt);
+        let a = g.amp;
+        let (swing, flex, arm, elbow) = (28.0, 50.0, 20.0, 25.0);
+        for (sf, off) in [(".L", 0.0), (".R", 0.5)] {
+            let thigh = move |p: f64| -swing * a * sn(p + off, 1.0, 0.0);
+            let shin = move |p: f64| flex * a * (TAU * (p + off)).cos().max(0.0).powi(2);
+            g.bone(&format!("thigh{sf}"), move |p| pitch(thigh(p)));
+            g.bone(&format!("shin{sf}"), move |p| pitch(shin(p)));
+            g.bone(&format!("foot{sf}"), move |p| pitch(-0.7 * (thigh(p) + shin(p))));
+            g.bone(&format!("upper_arm{sf}"), move |p| pitch(arm * a * sn(p + off, 1.0, 0.0)));
+            g.bone(&format!("forearm{sf}"), move |p| pitch(-elbow * a * (0.5 - 0.5 * sn(p + off, 1.0, 0.0))));
+        }
+        g.bone("hips", |p| yaw(-5.0 * a * sn(p, 1.0, 0.0)) * roll(2.0 * a * sn(p, 1.0, 0.0)));
+        g.bone("spine_2", |p| yaw(3.0 * a * sn(p, 1.0, 0.0)));
+        g.bone("chest", |p| yaw(3.0 * a * sn(p, 1.0, 0.0)));
+        g.bone("head", |p| yaw(-1.5 * a * sn(p, 1.0, 0.0)) * pitch(-2.0 * a * (2.0 * TAU * p).cos()));
+        for (i, name) in g.tail_names().into_iter().enumerate() {
+            let k = i as f64 + 1.0;
+            g.bone(&name, move |p| yaw(a * (3.0 + k) * sn(p, 1.0, 0.5 * k)));
+        }
+        let (bob, sway) = (0.012 * g.hs * a, 0.008 * g.hs * a);
+        g.root(move |p| Vec3::new(sway * sn(p, 1.0, 0.0), 0.0, bob * (2.0 * TAU * p).cos()));
+        g.finish()
+    }
+
+    /// Head (and neck/chest) turn left and right with a gentle nod, 4 s loop.
+    pub fn look_around(skel: &Skeleton, opt: &AnimOptions) -> Clip {
+        let mut g = Gen::new(skel, "look_around", 4.0, opt);
+        let a = g.amp;
+        let yaw_curve = move |p: f64| 40.0 * a * (0.8 * sn(p, 1.0, 0.0) + 0.2 * sn(p, 3.0, 0.0));
+        g.bone("head", move |p| yaw(0.55 * yaw_curve(p)) * pitch(7.0 * a * sn(p, 2.0, 0.6)) * roll(3.0 * a * sn(p, 1.0, 0.0)));
+        g.bone("neck", move |p| yaw(0.30 * yaw_curve(p)) * pitch(3.0 * a * sn(p, 2.0, 0.6)));
+        g.bone("chest", move |p| yaw(0.15 * yaw_curve(p)));
+        for (i, name) in g.tail_names().into_iter().enumerate() {
+            let k = i as f64 + 1.0;
+            g.bone(&name, move |p| yaw(-a * (1.5 + 0.5 * k) * sn(p, 1.0, 0.5 * k + 0.5)));
+        }
+        g.finish()
+    }
+
+    /// One hop in 1 s: crouch, launch, tuck, land, settle.
+    pub fn jump(skel: &Skeleton, opt: &AnimOptions) -> Clip {
+        let mut g = Gen::new(skel, "jump", 1.0, opt);
+        let a = g.amp;
+        const THIGH: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -40.0), (0.35, 5.0), (0.55, -25.0), (0.75, -15.0), (0.85, -35.0), (1.0, 0.0)];
+        const SHIN: [(f64, f64); 7] = [(0.0, 0.0), (0.2, 70.0), (0.35, 5.0), (0.55, 35.0), (0.75, 20.0), (0.85, 55.0), (1.0, 0.0)];
+        const ARM: [(f64, f64); 7] = [(0.0, 0.0), (0.2, 20.0), (0.35, -60.0), (0.55, -45.0), (0.75, -20.0), (0.85, 10.0), (1.0, 0.0)];
+        const FORE: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -10.0), (0.35, -30.0), (0.55, -20.0), (0.75, -10.0), (0.85, -5.0), (1.0, 0.0)];
+        const SPINE: [(f64, f64); 7] = [(0.0, 0.0), (0.2, 12.0), (0.35, -6.0), (0.55, 3.0), (0.75, 5.0), (0.85, 10.0), (1.0, 0.0)];
+        const HEAD: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -8.0), (0.35, -10.0), (0.55, 0.0), (0.75, 2.0), (0.85, -5.0), (1.0, 0.0)];
+        const TAIL: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -5.0), (0.35, 15.0), (0.55, 10.0), (0.75, 5.0), (0.85, -5.0), (1.0, 0.0)];
+        const WING: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -10.0), (0.35, 40.0), (0.55, -30.0), (0.75, 20.0), (0.85, 0.0), (1.0, 0.0)];
+        const RISE: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -0.07), (0.35, 0.0), (0.55, 0.25), (0.75, 0.0), (0.85, -0.05), (1.0, 0.0)];
+
+        for sf in [".L", ".R"] {
+            g.bone(&format!("thigh{sf}"), |p| pitch(a * keyed(&THIGH, p)));
+            g.bone(&format!("shin{sf}"), |p| pitch(a * keyed(&SHIN, p)));
+            g.bone(&format!("foot{sf}"), |p| pitch(-0.7 * a * (keyed(&THIGH, p) + keyed(&SHIN, p))));
+            g.bone(&format!("upper_arm{sf}"), |p| pitch(a * keyed(&ARM, p)));
+            g.bone(&format!("forearm{sf}"), |p| pitch(a * keyed(&FORE, p)));
+        }
+        for (sf, s) in [(".L", 1.0), (".R", -1.0)] {
+            g.bone(&format!("wing_root{sf}"), move |p| roll(-s * a * keyed(&WING, p)));
+            g.bone(&format!("wing_1{sf}"), move |p| roll(-s * a * 0.7 * keyed(&WING, (p - 0.03).max(0.0))));
+            g.bone(&format!("wing_2{sf}"), move |p| roll(-s * a * 0.5 * keyed(&WING, (p - 0.06).max(0.0))));
+        }
+        g.bone("hips", |p| pitch(-0.5 * a * keyed(&SPINE, p)));
+        g.bone("spine_1", |p| pitch(0.6 * a * keyed(&SPINE, p)));
+        g.bone("spine_2", |p| pitch(0.5 * a * keyed(&SPINE, p)));
+        g.bone("chest", |p| pitch(0.3 * a * keyed(&SPINE, p)));
+        g.bone("head", |p| pitch(a * keyed(&HEAD, p)));
+        for (i, name) in g.tail_names().into_iter().enumerate() {
+            let k = i as f64 + 1.0;
+            g.bone(&name, move |p| pitch(a * (0.5 + 0.12 * k) * keyed(&TAIL, p)));
+        }
+        let hs = g.hs;
+        g.root(move |p| Vec3::new(0.0, 0.0, a * hs * keyed(&RISE, p)));
+        g.finish()
+    }
+}
