@@ -30,6 +30,7 @@ func-name  ::= "box" | "cyl" | "cylinder" | "prism" | "pipe" | "hollow_cyl"
              | "cone" | "frustum" | "sphere" | "torus" | "revolve"
              | "arc_tube" | "tube" | "extrude2d" | "loft" | "thread" | "helix"
              | "sweep" | "text3d" | "text"
+             | "ball" | "ellipsoid" | "capsule" | "rcone" | "rbox" | "limb"
              | "clearance" | "section" | "checkpoint" | "rollback" | "undo" | "del"
              | "sqrt" | "sin" | "cos" | "asin" | "acos" | "abs" | "deg" | "rad"
              | pipe-op
@@ -40,6 +41,7 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
              | "align_z0" | "align" | "on" | "place_on" | "mirror"
              | "pattern_linear" | "pattern_radial" | "array" | "radial"
              | "mat" | "material" | "color"
+             | "blend" | "carve" | "overlap" | "mesh" | "voxelize"
 
 selector-kw ::= "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_rim"
               | "rim" | "sharp" | "boundary" | "all"
@@ -52,6 +54,7 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "edges" | "faces" | "w" | "width" | "t" | "thickness" | "open_top"
              | "dist" | "amt" | "depth" | "levels" | "union" | "mode" | "val" | "gap"
              | "name" | "color" | "metallic" | "roughness" | "tag" | "other" | "base"
+             | "k" | "voxel" | "a" | "b" | "ra" | "rb" | "ry" | "round" | "radius" | "pts"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*

@@ -9,9 +9,10 @@
 
 use forma_core::boolean::BoolOp;
 use forma_core::math::Vec3;
+use forma_core::sdf::{mesh_sdf, SdfNode};
 use forma_core::selector::{EdgeSelector, FaceSelector};
 use forma_core::{PolyMesh, Scene};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +149,7 @@ enum Val {
     Str(String),
     List(Vec<Val>),
     Mesh(PolyMesh),
+    Sdf(SdfNode),
 }
 
 impl Val {
@@ -215,7 +217,15 @@ impl Val {
     fn as_mesh(&self, ctx: &str) -> Result<PolyMesh, String> {
         match self {
             Val::Mesh(m) => Ok(m.clone()),
+            // Implicit meshing of organic shapes at the default resolution.
+            Val::Sdf(n) => mesh_sdf(n, 0.0, 0).map_err(|e| format!("{ctx}: {e}")),
             _ => Err(format!("{ctx}: expected mesh")),
+        }
+    }
+    fn as_sdf(&self, ctx: &str) -> Result<SdfNode, String> {
+        match self {
+            Val::Sdf(n) => Ok(n.clone()),
+            _ => Err(format!("{ctx}: expected an SDF shape (ball, ellipsoid, capsule, rcone, rbox, limb or a blend of them)")),
         }
     }
 }
@@ -311,6 +321,12 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        "ball" => &["r", "radius", "rot", "rotate", "at", "center"],
+        "ellipsoid" => &["rx", "ry", "rz", "rot", "rotate", "at", "center"],
+        "capsule" => &["a", "b", "r", "radius", "rot", "rotate", "at", "center"],
+        "rcone" => &["a", "b", "ra", "rb", "r0", "r1", "rot", "rotate", "at", "center"],
+        "rbox" => &["w", "width", "sx", "d", "depth", "sy", "h", "height", "sz", "round", "r", "radius", "rot", "rotate", "at", "center"],
+        "limb" => &["points", "pts", "r0", "r1", "r", "rot", "rotate", "at", "center"],
         _ => return None,
     })
 }
@@ -337,6 +353,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "unwrap" | "uv" => &["angle", "margin"],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
+        "blend" | "carve" | "overlap" => &["other", "k", "at"],
+        "mesh" | "voxelize" => &["voxel", "voxel_size", "size"],
         _ => return None,
     })
 }
@@ -348,6 +366,9 @@ struct Parser<'a> {
     stmts: usize,
     scene: &'a mut Scene,
     vars: HashMap<String, Val>,
+    /// SDF variables in assignment order; the ones never used afterwards become parts at the end.
+    sdf_order: Vec<String>,
+    sdf_used: HashSet<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -401,7 +422,32 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
+        self.materialize_sdf_parts()
+    }
+
+    /// Turn every SDF variable that was never consumed by a later expression into a scene part
+    /// (meshed at the default resolution), in assignment order so the last one is exported.
+    fn materialize_sdf_parts(&mut self) -> Result<(), String> {
+        let names = std::mem::take(&mut self.sdf_order);
+        for name in names {
+            if self.sdf_used.contains(&name) {
+                continue;
+            }
+            if let Some(Val::Sdf(node)) = self.vars.get(&name).cloned() {
+                let op_id = self.scene.next_op();
+                let m = mesh_sdf(&node, 0.0, op_id).map_err(|e| format!("{name}: {e}"))?;
+                self.scene.set_part(name.clone(), m).map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
+    }
+
+    fn note_sdf_binding(&mut self, name: &str, val: &Val) {
+        self.sdf_order.retain(|n| n != name);
+        self.sdf_used.remove(name);
+        if matches!(val, Val::Sdf(_)) {
+            self.sdf_order.push(name.to_string());
+        }
     }
 
     fn parse_stmt(&mut self) -> Result<(), String> {
@@ -414,16 +460,26 @@ impl<'a> Parser<'a> {
                 if let Val::Mesh(ref m) = val {
                     self.scene.set_part(name.clone(), m.clone()).map_err(|e| e.to_string())?;
                 }
+                self.note_sdf_binding(&name, &val);
                 self.vars.insert(name, val);
                 return Ok(());
             }
         }
         let val = self.parse_pipe()?;
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
-        if let Val::Mesh(m) = val {
-            if self.scene.part_names().is_empty() {
-                self.scene.set_part("result", m).map_err(|e| e.to_string())?;
+        match val {
+            Val::Mesh(m) => {
+                if self.scene.part_names().is_empty() {
+                    self.scene.set_part("result", m).map_err(|e| e.to_string())?;
+                }
             }
+            Val::Sdf(_) => {
+                if self.scene.part_names().is_empty() && self.sdf_order.is_empty() {
+                    self.note_sdf_binding("result", &val);
+                    self.vars.insert("result".to_string(), val);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -440,9 +496,8 @@ impl<'a> Parser<'a> {
                     other => return Err(format!("line {line}: expected op name after '|', got {other:?}")),
                 };
                 let (pos_args, kw_args) = self.parse_call_args()?;
-                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
-                let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
-                cur = Val::Mesh(next_mesh);
+                let mesh_ctx = format!("line {line}: pipe into '{op_name}'");
+                cur = self.apply_op_val(cur, &op_name, pos_args, kw_args, line, &mesh_ctx)?;
             }
             Ok(cur)
         })();
@@ -543,6 +598,9 @@ impl<'a> Parser<'a> {
                     "pi" | "PI" => Ok(Val::Num(PI)),
                     _ => {
                         if let Some(v) = self.vars.get(&id) {
+                            if matches!(v, Val::Sdf(_)) {
+                                self.sdf_used.insert(id.clone());
+                            }
                             Ok(v.clone())
                         } else if let Ok(m) = self.scene.get_part(&id) {
                             Ok(Val::Mesh((**m).clone()))
@@ -710,14 +768,17 @@ impl<'a> Parser<'a> {
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
-            | "mat" | "material" | "color" => {
+            | "mat" | "material" | "color"
+            | "blend" | "carve" | "overlap" | "mesh" | "voxelize" => {
                 if pos.is_empty() {
-                    return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
+                    return Err(format!("{ctx}: requires target shape as first argument (or use `shape | {name}(...)`)"));
                 }
                 let mut rest = pos;
-                let base = rest.remove(0).as_mesh(&ctx)?;
-                let out = self.apply_pipe_op(base, name, rest, kw, line)?;
-                return Ok(Val::Mesh(out));
+                let base = rest.remove(0);
+                return self.apply_op_val(base, name, rest, kw, line, &ctx);
+            }
+            "ball" | "ellipsoid" | "capsule" | "rcone" | "rbox" | "limb" => {
+                return self.build_sdf(name, &pos, &kw, &ctx);
             }
             _ => {}
         }
@@ -1006,6 +1067,244 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Val::Mesh(mesh))
+    }
+
+    /// Dispatch a pipe/function op on a value: SDF-native ops keep the shape implicit, every other op
+    /// meshes an SDF at the default resolution first.
+    fn apply_op_val(
+        &mut self,
+        base: Val,
+        op_name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+        mesh_ctx: &str,
+    ) -> Result<Val, String> {
+        const SDF_OPS: &[&str] = &[
+            "blend", "carve", "overlap", "translate", "move", "rotate", "rot", "scale", "mirror", "mesh", "voxelize",
+        ];
+        match base {
+            Val::Sdf(node) if SDF_OPS.contains(&op_name) => self.apply_sdf_op(node, op_name, pos, kw, line),
+            other => {
+                if matches!(op_name, "blend" | "carve" | "overlap" | "mesh" | "voxelize") {
+                    return Err(format!(
+                        "line {line}: {op_name}() works on SDF shapes (ball, ellipsoid, capsule, rcone, rbox, limb)"
+                    ));
+                }
+                let m = other.as_mesh(mesh_ctx)?;
+                Ok(Val::Mesh(self.apply_pipe_op(m, op_name, pos, kw, line)?))
+            }
+        }
+    }
+
+    fn build_sdf(
+        &mut self,
+        name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let num = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
+            for &k in keys {
+                if let Some(v) = kw.get(k) {
+                    return v.as_num(ctx);
+                }
+            }
+            if idx < pos.len() {
+                pos[idx].as_num(ctx)
+            } else if let Some(d) = def {
+                Ok(d)
+            } else {
+                Err(format!("{ctx}: missing argument '{}' (pos {idx})", keys[0]))
+            }
+        };
+        let vec3 = |idx: usize, keys: &[&str]| -> Result<Vec3, String> {
+            for &k in keys {
+                if let Some(v) = kw.get(k) {
+                    return v.as_vec3(ctx);
+                }
+            }
+            pos.get(idx)
+                .ok_or(format!("{ctx}: missing argument '{}' (pos {idx})", keys[0]))?
+                .as_vec3(ctx)
+        };
+        let positive = |v: f64, what: &str| -> Result<f64, String> {
+            if v.is_finite() && v > 1e-9 {
+                Ok(v)
+            } else {
+                Err(format!("{ctx}: {what} must be a positive number (got {v})"))
+            }
+        };
+        let non_neg = |v: f64, what: &str| -> Result<f64, String> {
+            if v.is_finite() && v >= 0.0 {
+                Ok(v)
+            } else {
+                Err(format!("{ctx}: {what} must be >= 0 (got {v})"))
+            }
+        };
+        let mut node = match name {
+            "ball" => SdfNode::ball(Vec3::ZERO, positive(num(0, &["r", "radius"], None)?, "radius")?),
+            "ellipsoid" => {
+                let rx = positive(num(0, &["rx"], None)?, "rx")?;
+                let ry = positive(num(1, &["ry"], Some(rx))?, "ry")?;
+                let rz = positive(num(2, &["rz"], Some(ry))?, "rz")?;
+                SdfNode::ellipsoid(Vec3::ZERO, Vec3::new(rx, ry, rz))
+            }
+            "capsule" => {
+                let a = vec3(0, &["a"])?;
+                let b = vec3(1, &["b"])?;
+                let r = positive(num(2, &["r", "radius"], None)?, "radius")?;
+                SdfNode::capsule(a, b, r)
+            }
+            "rcone" => {
+                let a = vec3(0, &["a"])?;
+                let b = vec3(1, &["b"])?;
+                let ra = non_neg(num(2, &["ra", "r0"], None)?, "ra")?;
+                let rb = non_neg(num(3, &["rb", "r1"], Some(ra))?, "rb")?;
+                if ra.max(rb) <= 1e-9 {
+                    return Err(format!("{ctx}: ra and rb cannot both be zero"));
+                }
+                SdfNode::round_cone(a, b, ra, rb)
+            }
+            "rbox" => {
+                let w = positive(num(0, &["w", "width", "sx"], None)?, "w")?;
+                let d = positive(num(1, &["d", "depth", "sy"], Some(w))?, "d")?;
+                let h = positive(num(2, &["h", "height", "sz"], Some(d))?, "h")?;
+                let round = non_neg(num(3, &["round", "r", "radius"], Some(w.min(d).min(h) * 0.25))?, "round")?;
+                SdfNode::round_box(Vec3::ZERO, Vec3::new(w, d, h) * 0.5, round)
+            }
+            "limb" => {
+                let pts = kw
+                    .get("points")
+                    .or_else(|| kw.get("pts"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing points (list of (x,y,z) or a bezier()/bspline() curve)"))?
+                    .as_vec3_list(ctx)?;
+                if pts.len() < 2 {
+                    return Err(format!("{ctx}: limb needs at least 2 points"));
+                }
+                if pts.len() > 1024 {
+                    return Err(format!("{ctx}: limb has {} points (max 1024)", pts.len()));
+                }
+                let r0 = non_neg(num(1, &["r0", "r"], None)?, "r0")?;
+                let r1 = non_neg(num(2, &["r1"], Some(r0))?, "r1")?;
+                if r0.max(r1) <= 1e-9 {
+                    return Err(format!("{ctx}: r0 and r1 cannot both be zero"));
+                }
+                SdfNode::limb(pts, r0, r1)
+            }
+            _ => return Err(format!("{ctx}: unknown shape '{name}'")),
+        };
+        if let Some(rot) = kw.get("rot").or_else(|| kw.get("rotate")) {
+            let rv = rot.as_vec3(ctx)?;
+            node = node.rotate_deg(rv.x, rv.y, rv.z);
+        }
+        if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
+            node = node.translate(at.as_vec3(ctx)?);
+        }
+        Ok(Val::Sdf(node))
+    }
+
+    fn apply_sdf_op(
+        &mut self,
+        node: SdfNode,
+        op: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+    ) -> Result<Val, String> {
+        let ctx = format!("line {line}: | {op}()");
+        if let Some(allowed) = allowed_pipe_kwargs(op) {
+            check_allowed_kwargs(&kw, allowed, &ctx)?;
+        }
+        let k_of = |kw: &HashMap<String, Val>, pos: &[Val], def: f64| -> Result<f64, String> {
+            let k = kw.get("k").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(def);
+            if k.is_finite() && k >= 0.0 {
+                Ok(k)
+            } else {
+                Err(format!("{ctx}: k must be >= 0 (got {k})"))
+            }
+        };
+        match op {
+            "blend" | "carve" | "overlap" => {
+                let mut other = pos
+                    .first()
+                    .or_else(|| kw.get("other"))
+                    .ok_or(format!("{ctx}: missing operand"))?
+                    .as_sdf(&ctx)?;
+                if let Some(at) = kw.get("at") {
+                    other = other.translate(at.as_vec3(&ctx)?);
+                }
+                Ok(Val::Sdf(match op {
+                    "blend" => node.union(other, k_of(&kw, &pos, 0.1)?),
+                    "carve" => node.subtract(other, k_of(&kw, &pos, 0.05)?),
+                    _ => node.intersect(other, k_of(&kw, &pos, 0.05)?),
+                }))
+            }
+            "move" | "translate" => {
+                let v = if pos.len() == 1 {
+                    pos[0].as_vec3(&ctx)?
+                } else {
+                    Vec3::new(
+                        pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                    )
+                };
+                Ok(Val::Sdf(node.translate(v)))
+            }
+            "rot" | "rotate" => {
+                let rx = pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let ry = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let rz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                Ok(Val::Sdf(node.rotate_deg(rx, ry, rz)))
+            }
+            "scale" => {
+                let sx = pos.first().ok_or(format!("{ctx}: missing scale"))?.as_num(&ctx)?;
+                let sy = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sx);
+                let sz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sy);
+                if !(sx.is_finite() && sy.is_finite() && sz.is_finite()) || sx <= 1e-9 {
+                    return Err(format!("{ctx}: SDF scale needs a positive finite factor (got {sx})"));
+                }
+                if (sx - sy).abs() > 1e-9 || (sx - sz).abs() > 1e-9 {
+                    return Err(format!(
+                        "{ctx}: SDF shapes only support uniform scale; use ellipsoid()/rbox() radii for non-uniform shapes, or `| mesh()` first"
+                    ));
+                }
+                Ok(Val::Sdf(node.scale(sx)))
+            }
+            "mirror" => {
+                let ax = pos
+                    .first()
+                    .or_else(|| kw.get("axis"))
+                    .ok_or(format!("{ctx}: missing axis"))?
+                    .as_str(&ctx)?
+                    .chars()
+                    .next()
+                    .unwrap_or('x');
+                let axis = match ax.to_ascii_lowercase() {
+                    'x' => 0,
+                    'y' => 1,
+                    'z' => 2,
+                    other => return Err(format!("{ctx}: axis must be x, y or z (got '{other}')")),
+                };
+                Ok(Val::Sdf(node.mirror(axis)))
+            }
+            "mesh" | "voxelize" => {
+                let vs = kw
+                    .get("voxel")
+                    .or_else(|| kw.get("voxel_size"))
+                    .or_else(|| kw.get("size"))
+                    .or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let op_id = self.scene.next_op();
+                let m = mesh_sdf(&node, vs, op_id).map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(Val::Mesh(m))
+            }
+            _ => Err(format!("{ctx}: unknown SDF op '{op}'")),
+        }
     }
 
     fn apply_pipe_op(
@@ -1327,6 +1626,8 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         stmts: 0,
         scene,
         vars: HashMap::new(),
+        sdf_order: Vec::new(),
+        sdf_used: HashSet::new(),
     };
     p.run()
 }

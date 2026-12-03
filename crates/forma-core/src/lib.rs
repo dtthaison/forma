@@ -22,6 +22,7 @@ pub mod primitives;
 pub mod remesh;
 pub mod render;
 pub mod scene;
+pub mod sdf;
 pub mod selector;
 pub mod spatial;
 pub mod uv;

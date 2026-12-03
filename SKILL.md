@@ -128,6 +128,38 @@ mug = body | add(handle)
   | mat("terracotta", color=(0.72, 0.36, 0.24), metallic=0.0, roughness=0.72)
 ```
 
+### Organic shapes (SDF) — characters & creatures
+Signed-distance shapes blend smoothly and mesh to one watertight, manifold surface (`organic` faces). Build the +x half, then `mirror(x)`.
+
+| Shape | Notes |
+|---|---|
+| `ball(r)` · `ellipsoid(rx,ry,rz)` | `at=(x,y,z)`, `rot=(rx,ry,rz)` work on every shape |
+| `capsule(a, b, r)` · `rcone(a, b, ra, rb)` | `a`,`b` = `(x,y,z)` ends; `rcone` tapers (horns, legs) |
+| `rbox(w, d, h, round)` | rounded box (overall size `w,d,h`) |
+| `limb(points_or_bezier, r0, r1)` | tube along a polyline or `bezier()`/`bspline()` curve, radius tapers `r0 -> r1` (tails, necks) |
+
+Ops: `blend(o, k=0.1)` smooth union · `carve(o, k=0.05)` smooth subtract · `overlap(o, k)` smooth intersect · `move` / `rot` / `scale(s)` (uniform only) · `mirror(x)` · `mesh(voxel=0)` (alias `voxelize`).
+An SDF assigned to a name that is not used again becomes a part automatically (default voxel = size/64); any mesh op (`decimate`, `mat`, `smooth`, `cut`, ...) meshes it first.
+
+```forma
+body  = rcone((0, 0.02, 0.24), (0, -0.02, 0.46), 0.22, 0.18)
+head  = ellipsoid(0.29, 0.26, 0.24, at=(0, -0.05, 0.68))
+horns = limb([(0.12, 0, 0.85), (0.17, 0.04, 0.97), (0.2, 0.13, 1.05)], 0.055, 0.008) | mirror(x)
+legs  = rcone((0.13, 0, 0.22), (0.14, -0.06, 0.08), 0.085, 0.07) | mirror(x)
+tail  = limb(bezier([(0, 0.16, 0.2), (0, 0.45, 0.12), (0.3, 0.55, 0.12), (0.38, 0.38, 0.27)]), 0.12, 0.02)
+eyes  = ball(0.06, at=(0.115, -0.25, 0.72)) | mirror(x)
+dragon = body | blend(head, 0.12) | blend(horns, 0.03) | blend(legs, 0.08) | blend(tail, 0.1)
+  | carve(eyes, 0.02) | mesh(voxel=0.01) | decimate(0.5) | align_z0()
+```
+Full model: `examples/characters/dragon.forma`.
+
+Tips:
+- `k` of about 0.05–0.3 of the part size; small `k` keeps creases (horn tips, eyes), large `k` melts parts together.
+- `mirror(x)` keeps only the x >= 0 half of what it is applied to and reflects it: put each side part at x > 0 (parts centred on x = 0 are fine).
+- Smaller `voxel` = more detail but slower (grid capped at ~150 cells per axis); features thinner than ~2 voxels vanish. Start with `mesh(voxel=0.01)` for a 1 m character.
+- Follow with `| decimate(0.5)` for a game-ready poly count and `| align_z0()` to sit on the ground.
+- `scale` on SDFs is uniform only; use `ellipsoid`/`rbox` radii for non-uniform shapes.
+
 ---
 
 ## 5. Troubleshooting & Best Practices
