@@ -150,6 +150,7 @@ pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions)
     }
 
     // --- initial weights, one bone at a time ---
+    let is_thigh: Vec<bool> = skel.bones.iter().map(|b| b.name.starts_with("thigh")).collect();
     let mut cur: Vec<Vec<(u16, f64)>> = vec![Vec::with_capacity(8); nv];
     for (i, b) in skel.bones.iter().enumerate() {
         let seg: Vec<f64> = mesh.verts.iter().map(|v| segment_distance(*v, b.head, b.tail)).collect();
@@ -166,7 +167,12 @@ pub fn compute_weights_with(mesh: &PolyMesh, skel: &Skeleton, opt: &SkinOptions)
         }
         let geo = surface_distance(&mesh.verts, &adj, &seeds);
         for vi in 0..nv {
-            let f = side_factor(mesh.verts[vi].x, sides[i]);
+            let mut f = side_factor(mesh.verts[vi].x, sides[i]);
+            if is_thigh[i] {
+                // Leg roots do not drive the belly above the hip joint: opposite swings of the two thighs
+                // would otherwise crease the midline of the torso.
+                f *= 1.0 - smoothstep(b.head.z, b.head.z + 0.12 * ext, mesh.verts[vi].z);
+            }
             if f <= 0.0 {
                 continue;
             }

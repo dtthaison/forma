@@ -18,7 +18,7 @@ pub mod skeleton;
 pub mod skin;
 
 pub use anim::{pose_mesh, pose_mesh_with, world_transforms, AnimOptions, Clip, Pose, Track};
-pub use gltf_export::write_skinned_glb;
+pub use gltf_export::{write_skinned_glb, write_skinned_glb_named};
 pub use quat::Quat;
 pub use skeleton::{Bone, Landmarks, Skeleton};
 pub use skin::{compute_weights, compute_weights_with, SkinOptions, SkinWeights};

@@ -94,6 +94,20 @@ pub fn write_skinned_glb(
     clips: &[Clip],
     yup: bool,
 ) -> Result<Vec<u8>, String> {
+    write_skinned_glb_named(mesh, skel, weights, clips, yup, "forma_mesh")
+}
+
+/// Like [`write_skinned_glb`], naming the mesh node and mesh `name` (the Forma part name). `TEXCOORD_0`
+/// is written only when the mesh carries UVs (after `unwrap()`); otherwise it would be unused data.
+pub fn write_skinned_glb_named(
+    mesh: &PolyMesh,
+    skel: &Skeleton,
+    weights: &SkinWeights,
+    clips: &[Clip],
+    yup: bool,
+    name: &str,
+) -> Result<Vec<u8>, String> {
+    let name = if name.is_empty() { "forma_mesh" } else { name };
     skel.validate()?;
     let nb = skel.bones.len();
     if nb == 0 {
@@ -140,6 +154,7 @@ pub fn write_skinned_glb(
 
     // ---- vertices (one output vertex per distinct (source vertex, normal, uv)) ----
     let has_mats = !mesh.materials.is_empty();
+    let has_uvs = mesh.faces.iter().any(|f| f.uvs.len() == f.verts.len());
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
     let corner_normals = mesh.compute_corner_normals();
     let mut positions: Vec<f32> = Vec::new();
@@ -161,7 +176,13 @@ pub fn write_skinned_glb(
                 let vi = f.verts[ci];
                 let v = mesh.verts[vi];
                 let n = conv(cn[ci]);
-                let uv = if has_face_uvs { f.uvs[ci] } else { triplanar_uv(v, raw_n) };
+                let uv = if has_face_uvs {
+                    f.uvs[ci]
+                } else if has_uvs {
+                    triplanar_uv(v, raw_n)
+                } else {
+                    [0.0, 0.0]
+                };
                 let key = (
                     vi,
                     [(n[0] * 1e4).round() as i32, (n[1] * 1e4).round() as i32, (n[2] * 1e4).round() as i32],
@@ -170,7 +191,9 @@ pub fn write_skinned_glb(
                 let idx = *cache.entry(key).or_insert_with(|| {
                     positions.extend_from_slice(&conv(v));
                     normals.extend_from_slice(&n);
-                    uvs.extend_from_slice(&uv);
+                    if has_uvs {
+                        uvs.extend_from_slice(&uv);
+                    }
                     joints.extend_from_slice(&weights.joints[vi]);
                     wts.extend_from_slice(&weights.weights[vi]);
                     count += 1;
@@ -189,8 +212,12 @@ pub fn write_skinned_glb(
     let pos_acc = b.acc(pos_view, F32, count as usize, "VEC3", Some(min_max(&positions, 3)));
     let nrm_view = b.view(&f32_bytes(normals.iter().copied()), Some(ARRAY_BUFFER));
     let nrm_acc = b.acc(nrm_view, F32, count as usize, "VEC3", None);
-    let uv_view = b.view(&f32_bytes(uvs.iter().copied()), Some(ARRAY_BUFFER));
-    let uv_acc = b.acc(uv_view, F32, count as usize, "VEC2", None);
+    let uv_acc = if has_uvs {
+        let uv_view = b.view(&f32_bytes(uvs.iter().copied()), Some(ARRAY_BUFFER));
+        Some(b.acc(uv_view, F32, count as usize, "VEC2", None))
+    } else {
+        None
+    };
     let mut jb = Vec::with_capacity(joints.len() * 2);
     for j in &joints {
         jb.extend_from_slice(&j.to_le_bytes());
@@ -213,12 +240,15 @@ pub fn write_skinned_glb(
         let a = b.acc(v, U32, idxs.len(), "SCALAR", None);
         let mut p = json!({
             "attributes": {
-                "POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc,
+                "POSITION": pos_acc, "NORMAL": nrm_acc,
                 "JOINTS_0": j_acc, "WEIGHTS_0": w_acc
             },
             "indices": a,
             "mode": 4
         });
+        if let Some(uv) = uv_acc {
+            p["attributes"]["TEXCOORD_0"] = json!(uv);
+        }
         if has_mats {
             p["material"] = json!(gid);
         }
@@ -245,7 +275,7 @@ pub fn write_skinned_glb(
         }
         nodes.push(node);
     }
-    nodes.push(json!({"name": "forma_mesh", "mesh": 0, "skin": 0}));
+    nodes.push(json!({"name": name, "mesh": 0, "skin": 0}));
 
     let mut ibm = Vec::with_capacity(nb * 16);
     for bone in &skel.bones {
@@ -332,7 +362,7 @@ pub fn write_skinned_glb(
         "scene": 0,
         "scenes": [{"nodes": scene_nodes}],
         "nodes": nodes,
-        "meshes": [{"name": "forma_mesh", "primitives": prims}],
+        "meshes": [{"name": name, "primitives": prims}],
         "skins": [skin],
         "buffers": [{"byteLength": b.bin.len()}],
         "bufferViews": b.views,

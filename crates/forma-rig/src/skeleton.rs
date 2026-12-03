@@ -264,9 +264,86 @@ fn add_chain(
     Ok(par)
 }
 
+/// Centerline of a tail that may curl: geodesic (hop-by-hop through nearby candidate vertices)
+/// distance from `root`, the farthest vertex is the tip, and the centerline is the centroid of the
+/// candidates in consecutive distance slices. Falls back to the ball march for degenerate input.
+fn trace_tail(cands: &[Vec3], root: Vec3, h: f64, fallback_dir: Vec3) -> Vec<Vec3> {
+    const MAX_NODES: usize = 3000;
+    let stride = cands.len().div_ceil(MAX_NODES).max(1);
+    let nodes: Vec<Vec3> = cands.iter().copied().step_by(stride).collect();
+    let n = nodes.len();
+    if n < 20 {
+        return trace_tail_march(cands, root, h, fallback_dir);
+    }
+    // Hop radius: a few times the typical vertex spacing, so a thin gap (tail tip under a wing) is not bridged.
+    let mut nn: Vec<f64> = (0..n)
+        .step_by((n / 200).max(1))
+        .map(|i| {
+            (0..n).filter(|&j| j != i).map(|j| (nodes[j] - nodes[i]).len()).fold(f64::INFINITY, f64::min)
+        })
+        .collect();
+    nn.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let link = (2.4 * nn[nn.len() / 2]).clamp(0.02 * h, 0.07 * h);
+    let seed_r = 0.2 * h;
+    let mut dist = vec![f64::INFINITY; n];
+    for (i, p) in nodes.iter().enumerate() {
+        let d = (*p - root).len();
+        if d < seed_r {
+            dist[i] = d;
+        }
+    }
+    let mut done = vec![false; n];
+    loop {
+        let mut u = usize::MAX;
+        let mut best = f64::INFINITY;
+        for i in 0..n {
+            if !done[i] && dist[i] < best {
+                best = dist[i];
+                u = i;
+            }
+        }
+        if u == usize::MAX {
+            break;
+        }
+        done[u] = true;
+        for v in 0..n {
+            if !done[v] {
+                let d = (nodes[v] - nodes[u]).len();
+                if d < link && best + d < dist[v] {
+                    dist[v] = best + d;
+                }
+            }
+        }
+    }
+    let lmax = dist.iter().copied().filter(|d| d.is_finite()).fold(0.0_f64, f64::max);
+    if lmax < 0.15 * h {
+        return trace_tail_march(cands, root, h, fallback_dir);
+    }
+    let slices = 24usize;
+    let width = lmax / slices as f64;
+    let mut acc = vec![(Vec3::ZERO, 0usize); slices];
+    for i in 0..n {
+        if dist[i].is_finite() {
+            let k = ((dist[i] / width) as usize).min(slices - 1);
+            acc[k].0 += nodes[i];
+            acc[k].1 += 1;
+        }
+    }
+    let mut pts = vec![root];
+    for (sum, c) in acc {
+        if c > 0 {
+            pts.push(sum / c as f64);
+        }
+    }
+    if pts.len() < 3 {
+        return trace_tail_march(cands, root, h, fallback_dir);
+    }
+    pts
+}
+
 /// Follow the tail's centerline by marching a ball through `cands`, starting at `root`.
 /// Returns the polyline root..tip (at least two points).
-fn trace_tail(cands: &[Vec3], root: Vec3, h: f64, fallback_dir: Vec3) -> Vec<Vec3> {
+fn trace_tail_march(cands: &[Vec3], root: Vec3, h: f64, fallback_dir: Vec3) -> Vec<Vec3> {
     let step = 0.05 * h;
     let radius = 0.14 * h;
     let mut dir = fallback_dir.normalized();
@@ -363,7 +440,7 @@ fn build_dragon(mesh: &PolyMesh, lm: &Landmarks) -> Result<Skeleton, String> {
                 .verts
                 .iter()
                 .copied()
-                .filter(|p| p.y > f.yb + 0.10 * h && (p.z - f.minz) < 0.5 * h)
+                .filter(|p| p.y > f.yb + 0.20 * h && (p.z - f.minz) < 0.42 * h)
                 .collect();
             trace_tail(&cands, tail_root, h, Vec3::new(0.0, 1.0, 0.0))
         }
