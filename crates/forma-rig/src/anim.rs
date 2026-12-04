@@ -287,6 +287,18 @@ fn roll(deg: f64) -> Quat {
 fn yaw(deg: f64) -> Quat {
     Quat::from_euler_deg(0.0, 0.0, deg)
 }
+/// True for a four-legged rig: both `hand.L` and `thigh.L` exist and the hand's tail (the front paw
+/// tip) is on the ground, within 15% of the skeleton height above its lowest point. Biped and dragon
+/// presets carry their hands in the air, so they stay false.
+pub fn is_quadruped(skel: &Skeleton) -> bool {
+    let (Some(h), Some(_)) = (skel.index_of("hand.L"), skel.index_of("thigh.L")) else {
+        return false;
+    };
+    let bb = skel.extent();
+    let height = bb.size().z;
+    height > 1e-9 && skel.bones[h].tail.z <= bb.min.z + 0.15 * height
+}
+
 fn sn(ph: f64, mult: f64, lag: f64) -> f64 {
     (TAU * mult * ph - lag).sin()
 }
@@ -317,6 +329,8 @@ impl Clip {
     pub fn idle(skel: &Skeleton, opt: &AnimOptions) -> Clip {
         let mut g = Gen::new(skel, "idle", 3.0, opt);
         let a = g.amp;
+        // standing front legs of a quadruped should not wobble
+        let arm_k = if is_quadruped(skel) { 0.5 } else { 1.0 };
         g.bone("spine_1", |p| pitch(-0.8 * a * sn(p, 1.0, 0.0)));
         g.bone("spine_2", |p| pitch(-1.2 * a * sn(p, 1.0, 0.3)));
         g.bone("chest", |p| pitch(-1.8 * a * sn(p, 1.0, 0.6)));
@@ -329,7 +343,7 @@ impl Clip {
         for (sf, s) in [(".L", 1.0), (".R", -1.0)] {
             g.bone(&format!("wing_root{sf}"), move |p| roll(-s * 2.0 * a * sn(p, 1.0, 0.5)));
             g.bone(&format!("wing_1{sf}"), move |p| roll(-s * 2.5 * a * sn(p, 1.0, 0.9)));
-            g.bone(&format!("upper_arm{sf}"), move |p| pitch(1.5 * a * sn(p, 1.0, 0.8)) * roll(-s * 1.0 * a * sn(p, 1.0, 0.2)));
+            g.bone(&format!("upper_arm{sf}"), move |p| pitch(arm_k * 1.5 * a * sn(p, 1.0, 0.8)) * roll(-s * arm_k * a * sn(p, 1.0, 0.2)));
         }
         let z = 0.004 * g.hs * a;
         g.root(move |p| Vec3::new(0.0, 0.0, z * sn(p, 1.0, 0.0)));
@@ -380,15 +394,33 @@ impl Clip {
     pub fn walk(skel: &Skeleton, opt: &AnimOptions) -> Clip {
         let mut g = Gen::new(skel, "walk", 1.0, opt);
         let a = g.amp;
-        let (swing, flex, arm, elbow) = (28.0, 50.0, 20.0, 25.0);
-        for (sf, off) in [(".L", 0.0), (".R", 0.5)] {
-            let thigh = move |p: f64| -swing * a * sn(p + off, 1.0, 0.0);
-            let shin = move |p: f64| flex * a * (TAU * (p + off)).cos().max(0.0).powi(2);
-            g.bone(&format!("thigh{sf}"), move |p| pitch(thigh(p)));
-            g.bone(&format!("shin{sf}"), move |p| pitch(shin(p)));
-            g.bone(&format!("foot{sf}"), move |p| pitch(-0.7 * (thigh(p) + shin(p))));
-            g.bone(&format!("upper_arm{sf}"), move |p| pitch(arm * a * sn(p + off, 1.0, 0.0)));
-            g.bone(&format!("forearm{sf}"), move |p| pitch(-elbow * a * (0.5 - 0.5 * sn(p + off, 1.0, 0.0))));
+        if is_quadruped(skel) {
+            // diagonal gait: the front legs move like the hind legs, front .L with hind .R
+            let (swing, flex) = (22.0, 35.0);
+            for (sf, off) in [(".L", 0.0), (".R", 0.5)] {
+                let thigh = move |p: f64| -swing * a * sn(p + off, 1.0, 0.0);
+                let shin = move |p: f64| flex * a * (TAU * (p + off)).cos().max(0.0).powi(2);
+                g.bone(&format!("thigh{sf}"), move |p| pitch(thigh(p)));
+                g.bone(&format!("shin{sf}"), move |p| pitch(shin(p)));
+                g.bone(&format!("foot{sf}"), move |p| pitch(-0.7 * (thigh(p) + shin(p))));
+                let fo = off + 0.5;
+                let f_thigh = move |p: f64| -swing * a * sn(p + fo, 1.0, 0.0);
+                let f_shin = move |p: f64| flex * a * (TAU * (p + fo)).cos().max(0.0).powi(2);
+                g.bone(&format!("upper_arm{sf}"), move |p| pitch(f_thigh(p)));
+                g.bone(&format!("forearm{sf}"), move |p| pitch(f_shin(p)));
+                g.bone(&format!("hand{sf}"), move |p| pitch(-0.7 * (f_thigh(p) + f_shin(p))));
+            }
+        } else {
+            let (swing, flex, arm, elbow) = (28.0, 50.0, 20.0, 25.0);
+            for (sf, off) in [(".L", 0.0), (".R", 0.5)] {
+                let thigh = move |p: f64| -swing * a * sn(p + off, 1.0, 0.0);
+                let shin = move |p: f64| flex * a * (TAU * (p + off)).cos().max(0.0).powi(2);
+                g.bone(&format!("thigh{sf}"), move |p| pitch(thigh(p)));
+                g.bone(&format!("shin{sf}"), move |p| pitch(shin(p)));
+                g.bone(&format!("foot{sf}"), move |p| pitch(-0.7 * (thigh(p) + shin(p))));
+                g.bone(&format!("upper_arm{sf}"), move |p| pitch(arm * a * sn(p + off, 1.0, 0.0)));
+                g.bone(&format!("forearm{sf}"), move |p| pitch(-elbow * a * (0.5 - 0.5 * sn(p + off, 1.0, 0.0))));
+            }
         }
         g.bone("hips", |p| yaw(-5.0 * a * sn(p, 1.0, 0.0)) * roll(2.0 * a * sn(p, 1.0, 0.0)));
         g.bone("spine_2", |p| yaw(3.0 * a * sn(p, 1.0, 0.0)));
@@ -398,7 +430,8 @@ impl Clip {
             let k = i as f64 + 1.0;
             g.bone(&name, move |p| yaw(a * (3.0 + k) * sn(p, 1.0, 0.5 * k)));
         }
-        let (bob, sway) = (0.012 * g.hs * a, 0.008 * g.hs * a);
+        let quad = is_quadruped(skel);
+        let (bob, sway) = ((if quad { 0.008 } else { 0.012 }) * g.hs * a, 0.008 * g.hs * a);
         g.root(move |p| Vec3::new(sway * sn(p, 1.0, 0.0), 0.0, bob * (2.0 * TAU * p).cos()));
         g.finish()
     }
@@ -432,12 +465,22 @@ impl Clip {
         const WING: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -10.0), (0.35, 40.0), (0.55, -30.0), (0.75, 20.0), (0.85, 0.0), (1.0, 0.0)];
         const RISE: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -0.07), (0.35, 0.0), (0.55, 0.25), (0.75, 0.0), (0.85, -0.05), (1.0, 0.0)];
 
+        let quad = is_quadruped(skel);
+        // front legs of a quadruped follow the hind-leg curves, a little later (0.03 of the cycle
+        // in mid-air, none at the loop ends so the clip still closes)
+        let lag = |p: f64| (p - 0.03 * (std::f64::consts::PI * p).sin()).max(0.0);
         for sf in [".L", ".R"] {
             g.bone(&format!("thigh{sf}"), |p| pitch(a * keyed(&THIGH, p)));
             g.bone(&format!("shin{sf}"), |p| pitch(a * keyed(&SHIN, p)));
             g.bone(&format!("foot{sf}"), |p| pitch(-0.7 * a * (keyed(&THIGH, p) + keyed(&SHIN, p))));
-            g.bone(&format!("upper_arm{sf}"), |p| pitch(a * keyed(&ARM, p)));
-            g.bone(&format!("forearm{sf}"), |p| pitch(a * keyed(&FORE, p)));
+            if quad {
+                g.bone(&format!("upper_arm{sf}"), |p| pitch(a * keyed(&THIGH, lag(p))));
+                g.bone(&format!("forearm{sf}"), |p| pitch(a * keyed(&SHIN, lag(p))));
+                g.bone(&format!("hand{sf}"), |p| pitch(-0.7 * a * (keyed(&THIGH, lag(p)) + keyed(&SHIN, lag(p)))));
+            } else {
+                g.bone(&format!("upper_arm{sf}"), |p| pitch(a * keyed(&ARM, p)));
+                g.bone(&format!("forearm{sf}"), |p| pitch(a * keyed(&FORE, p)));
+            }
         }
         for (sf, s) in [(".L", 1.0), (".R", -1.0)] {
             g.bone(&format!("wing_root{sf}"), move |p| roll(-s * a * keyed(&WING, p)));

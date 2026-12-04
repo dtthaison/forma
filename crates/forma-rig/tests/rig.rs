@@ -645,3 +645,59 @@ fn many_bones_keep_valid_four_influence_weights() {
     }
     assert_eq!(w, compute_weights(&mesh, &s).unwrap());
 }
+
+// ------------------------------------------------------------------ quadruped clips
+
+/// World position of the tail of bone `name` in `pose`.
+fn bone_tail_world(skel: &Skeleton, pose: &Pose, name: &str) -> Vec3 {
+    let i = skel.index_of(name).expect("bone");
+    let (q, pivot) = world_transforms(skel, pose)[i];
+    let b = &skel.bones[i];
+    pivot + q.rotate(b.tail - b.head)
+}
+
+#[test]
+fn is_quadruped_only_for_four_legged_rigs() {
+    assert!(is_quadruped(&quadruped().skel));
+    assert!(!is_quadruped(&biped().skel));
+    assert!(!is_quadruped(&dragon().skel));
+}
+
+#[test]
+fn quadruped_walk_keeps_front_paws_down_and_diagonal() {
+    let r = quadruped();
+    let h = r.skel.extent().size().z;
+    let rest = Pose::rest(&r.skel);
+    let rest_paw = bone_tail_world(&r.skel, &rest, "hand.L");
+    let walk = Clip::walk(&r.skel, &AnimOptions::default());
+    let (mut best_t, mut best_y) = (0.0, f64::INFINITY);
+    for i in 0..=40 {
+        let t = walk.duration * i as f64 / 40.0;
+        let pose = walk.sample(&r.skel, t);
+        let paw = bone_tail_world(&r.skel, &pose, "hand.L");
+        assert!(paw.z >= rest_paw.z - 0.02 * h, "front paw dips below the ground at t={t}: {} vs {}", paw.z, rest_paw.z);
+        let hind = bone_tail_world(&r.skel, &pose, "foot.R");
+        if hind.y < best_y {
+            best_y = hind.y;
+            best_t = t;
+        }
+    }
+    // hind R paw is furthest forward (-y): the diagonal front L paw is forward of its rest too
+    let pose = walk.sample(&r.skel, best_t);
+    let paw = bone_tail_world(&r.skel, &pose, "hand.L");
+    assert!(paw.y < rest_paw.y, "front L paw not forward when hind R is: {} vs rest {}", paw.y, rest_paw.y);
+}
+
+#[test]
+fn quadruped_jump_does_not_stick_front_legs_forward() {
+    let r = quadruped();
+    let h = r.skel.extent().size().z;
+    let rest = Pose::rest(&r.skel);
+    let jump = Clip::jump(&r.skel, &AnimOptions::default());
+    let pose = jump.sample(&r.skel, 0.55);
+    for name in ["hand.L", "hand.R"] {
+        let rest_paw = bone_tail_world(&r.skel, &rest, name);
+        let paw = bone_tail_world(&r.skel, &pose, name);
+        assert!(rest_paw.y - paw.y < 0.10 * h, "{name} stuck out forward: {} vs rest {}", paw.y, rest_paw.y);
+    }
+}
