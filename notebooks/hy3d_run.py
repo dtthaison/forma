@@ -31,13 +31,19 @@ try:
     from PIL import Image
     from hy3dgen.rembg import BackgroundRemover
     order = ['front', 'left', 'back', 'right']
-    rembg = BackgroundRemover()
+    rembg = None
     images = {}
     os.makedirs(os.path.join(a.out, 'views_nobg'), exist_ok=True)
     for v in order:
         p = os.path.join(a.views, f'{v}.png')
         if os.path.exists(p):
-            images[v] = rembg(Image.open(p).convert('RGB'))
+            im = Image.open(p)
+            # Already cut out (cut_bg.py)? Use it as is: rembg on Colab was SIGKILLed on 2026-12-04.
+            if im.mode == 'RGBA' and im.getchannel('A').getextrema()[0] < 128:
+                images[v] = im
+            else:
+                rembg = rembg or BackgroundRemover()
+                images[v] = rembg(im.convert('RGB'))
             images[v].save(os.path.join(a.out, 'views_nobg', f'{v}.png'))
     assert 'front' in images, 'front.png is required'
     log('views', list(images))
