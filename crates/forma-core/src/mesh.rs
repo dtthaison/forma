@@ -8,12 +8,25 @@ use std::collections::{BTreeMap, HashMap};
 
 pub type LineageId = u64;
 
+/// An encoded base-color image (PNG or JPEG bytes, exactly as stored in a glTF `image`), sampled with the
+/// face-corner UVs in [`Face::uvs`] (glTF convention: origin top-left, `v` down, `TEXCOORD_0`).
+/// The bytes are shared (`Arc`), so cloning a mesh does not copy the image.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Texture {
+    /// `image/png` or `image/jpeg`.
+    pub mime: String,
+    pub data: std::sync::Arc<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Material {
     pub name: String,
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// `baseColorTexture` image, if any. Only valid while the faces using this material keep their UVs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<Texture>,
 }
 
 impl Default for Material {
@@ -23,6 +36,7 @@ impl Default for Material {
             color: [0.78, 0.80, 0.84, 1.0],
             metallic: 0.1,
             roughness: 0.55,
+            texture: None,
         }
     }
 }
@@ -487,8 +501,36 @@ impl PolyMesh {
 
     pub fn flip_winding(&mut self) {
         for f in &mut self.faces {
+            // Per-corner UVs travel with their corners.
+            if f.uvs.len() == f.verts.len() {
+                f.uvs.reverse();
+            }
             f.verts.reverse();
         }
+    }
+
+    /// True if any material carries a base-color texture.
+    pub fn has_textures(&self) -> bool {
+        self.materials.iter().any(|m| m.texture.is_some())
+    }
+
+    /// Drop every material texture and the UVs of the faces that used one; returns how many textures were
+    /// dropped. Used by operations that rebuild topology, where the old UVs no longer match the new faces.
+    pub fn strip_textures(&mut self) -> usize {
+        let textured: Vec<bool> = self.materials.iter().map(|m| m.texture.is_some()).collect();
+        let n = textured.iter().filter(|&&t| t).count();
+        if n == 0 {
+            return 0;
+        }
+        for f in &mut self.faces {
+            if textured.get(f.mat_id as usize).copied().unwrap_or(false) {
+                f.uvs.clear();
+            }
+        }
+        for m in &mut self.materials {
+            m.texture = None;
+        }
+        n
     }
 
     pub fn signed_volume(&self) -> f64 {

@@ -179,7 +179,7 @@ fn stress_random_blends_are_watertight() {
 // ---------- materials (paint) ----------
 
 fn mat(name: &str, rgb: [f32; 3]) -> forma_core::Material {
-    forma_core::Material { name: name.into(), color: [rgb[0], rgb[1], rgb[2], 1.0], metallic: 0.0, roughness: 0.6 }
+    forma_core::Material { name: name.into(), color: [rgb[0], rgb[1], rgb[2], 1.0], metallic: 0.0, roughness: 0.6, texture: None }
 }
 
 fn face_centroid(m: &PolyMesh, fi: usize) -> Vec3 {

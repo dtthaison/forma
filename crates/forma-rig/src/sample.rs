@@ -80,7 +80,7 @@ pub fn dragon_mesh(voxel: f64) -> Result<PolyMesh, String> {
     ];
     m.materials.clear();
     for (name, color) in mats {
-        m.add_material(Material { name: name.into(), color, metallic: 0.0, roughness: 0.6 });
+        m.add_material(Material { name: name.into(), color, metallic: 0.0, roughness: 0.6, texture: None });
     }
     for fi in 0..m.faces.len() {
         let c = m.face_centroid(fi);

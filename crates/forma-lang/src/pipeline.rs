@@ -387,6 +387,7 @@ fn parse_paint(pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<Opti
         color: [c[0], c[1], c[2], 1.0],
         metallic: metallic.clamp(0.0, 1.0),
         roughness: roughness.clamp(0.0, 1.0),
+        texture: None,
     }))
 }
 
@@ -1100,9 +1101,14 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?;
-                self.scene
-                    .load_asset_mesh_with_opts(path_or_key, yup)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let (m, import_warnings) = self
+                    .scene
+                    .load_asset_mesh_with_warnings(path_or_key, yup)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                for w in import_warnings {
+                    self.scene.push_warning(format!("{ctx}: {w}"));
+                }
+                m
             }
             _ => return Err(format!("{ctx}: unknown function '{name}'")),
         };
@@ -1423,7 +1429,34 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Apply a mesh op. Ops that keep every face and its corner order (transforms, shading, material
+    /// assignment) keep imported textures; every other op rebuilds topology, so the old UVs no longer match
+    /// and the texture is dropped with a warning instead of being drawn wrongly.
     fn apply_pipe_op(
+        &mut self,
+        mesh: PolyMesh,
+        op_name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+    ) -> Result<PolyMesh, String> {
+        // `unwrap` writes fresh UVs, which an image made for the old UVs does not fit either.
+        const UV_SAFE_OPS: &[&str] = &[
+            "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "smooth", "flat",
+            "mat", "material", "paint", "color",
+        ];
+        let mut result = self.apply_pipe_op_inner(mesh, op_name, pos, kw, line)?;
+        if !UV_SAFE_OPS.contains(&op_name) && result.has_textures() {
+            let n = result.strip_textures();
+            self.scene.push_warning(format!(
+                "line {line}: | {op_name}() changes the mesh topology or UVs, so the imported texture no longer fits: dropped {n} texture{} (colors are kept). Do such ops before the image-to-3D texturing step, or re-bake the texture afterwards",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        Ok(result)
+    }
+
+    fn apply_pipe_op_inner(
         &mut self,
         mut mesh: PolyMesh,
         op_name: &str,
@@ -1603,6 +1636,7 @@ impl<'a> Parser<'a> {
                     color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
+                    texture: None,
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
@@ -1628,6 +1662,7 @@ impl<'a> Parser<'a> {
                     color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
                     metallic: 0.1,
                     roughness: 0.5,
+                    texture: None,
                 };
                 mesh.assign_material(mat, None);
                 Ok(mesh)

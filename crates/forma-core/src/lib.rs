@@ -28,7 +28,7 @@ pub mod spatial;
 pub mod uv;
 
 pub use invariants::MeshInvariants;
-pub use mesh::{Face, LineageId, Material, PolyMesh};
+pub use mesh::{Face, LineageId, Material, PolyMesh, Texture};
 pub use scene::{Observation, PartExtra, Scene, SceneError};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use spatial::{ClearanceReport, SectionReport};

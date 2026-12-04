@@ -10,6 +10,7 @@ use crate::anim::Clip;
 use crate::quat::Quat;
 use crate::skeleton::Skeleton;
 use crate::skin::SkinWeights;
+use forma_core::export::material_writes_texture;
 use forma_core::math::Vec3;
 use forma_core::mesh::PolyMesh;
 use serde_json::{json, Value};
@@ -196,6 +197,9 @@ pub fn write_scene_skinned_glb(parts: &[ScenePart], yup: bool) -> Result<Vec<u8>
     let mut gl_meshes: Vec<Value> = Vec::new();
     let mut skins: Vec<Value> = Vec::new();
     let mut materials: Vec<Value> = Vec::new();
+    let mut images: Vec<Value> = Vec::new();
+    let mut textures: Vec<Value> = Vec::new();
+    let mut image_map: HashMap<usize, usize> = HashMap::new(); // Arc<image bytes> ptr -> texture index
     let mut scene_nodes: Vec<usize> = Vec::new();
     // (index into `parts`, index of the part's first joint node) for every rigged part.
     let mut rigged: Vec<(usize, usize)> = Vec::new();
@@ -218,11 +222,13 @@ pub fn write_scene_skinned_glb(parts: &[ScenePart], yup: bool) -> Result<Vec<u8>
         let mut count = 0u32;
         let mut cache: HashMap<(usize, [i32; 3], [i32; 2]), u32> = HashMap::new();
         let mut groups: Vec<Vec<u32>> = vec![Vec::new(); num_groups];
+        let mut group_has_uv: Vec<bool> = vec![false; num_groups];
 
         for (fi, f) in mesh.faces.iter().enumerate() {
             let raw_n = mesh.face_normal(fi);
             let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
             let has_face_uvs = f.uvs.len() == f.verts.len();
+            group_has_uv[gid] |= has_face_uvs;
             let cn = &corner_normals[fi];
             for tri in mesh.triangulate_face_corners(fi) {
                 for ci in tri {
@@ -295,15 +301,30 @@ pub fn write_scene_skinned_glb(parts: &[ScenePart], yup: bool) -> Result<Vec<u8>
 
         let mat_base = materials.len();
         if has_mats {
-            for m in &mesh.materials {
-                materials.push(json!({
+            for (gid, m) in mesh.materials.iter().enumerate() {
+                let mut mj = json!({
                     "name": m.name,
                     "pbrMetallicRoughness": {
                         "baseColorFactor": m.color,
                         "metallicFactor": m.metallic,
                         "roughnessFactor": m.roughness
                     }
-                }));
+                });
+                // Embedded base-color image, only for a material that has triangles and UVs.
+                if let Some(tex) = &m.texture {
+                    let used = groups.get(gid).is_some_and(|g| !g.is_empty());
+                    if used && material_writes_texture(m, group_has_uv[gid]) {
+                        let ptr = std::sync::Arc::as_ptr(&tex.data) as usize;
+                        let ti = *image_map.entry(ptr).or_insert_with(|| {
+                            let view = b.view(&tex.data, None);
+                            images.push(json!({"bufferView": view, "mimeType": tex.mime}));
+                            textures.push(json!({"sampler": 0, "source": images.len() - 1}));
+                            textures.len() - 1
+                        });
+                        mj["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index": ti});
+                    }
+                }
+                materials.push(mj);
             }
         }
 
@@ -472,6 +493,11 @@ pub fn write_scene_skinned_glb(parts: &[ScenePart], yup: bool) -> Result<Vec<u8>
     });
     if !skins.is_empty() {
         root["skins"] = json!(skins);
+    }
+    if !images.is_empty() {
+        root["images"] = json!(images);
+        root["samplers"] = json!([{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}]);
+        root["textures"] = json!(textures);
     }
     if !materials.is_empty() {
         root["materials"] = json!(materials);

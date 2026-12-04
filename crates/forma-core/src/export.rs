@@ -22,6 +22,16 @@ fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
     }
 }
 
+/// The one sampler written for every textured material: linear filtering with mipmaps, repeat wrapping
+/// (the glTF defaults, spelled out).
+pub const TEXTURE_SAMPLER_JSON: &str = r#"{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}"#;
+
+/// Whether material `mat` is written with its `baseColorTexture`: it has an image and at least one face
+/// that uses it carries per-corner UVs (`group_has_uv`); otherwise the image would sample made-up UVs.
+pub fn material_writes_texture(mat: &crate::mesh::Material, group_has_uv: bool) -> bool {
+    mat.texture.is_some() && group_has_uv
+}
+
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O).
 pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
     let conv = |p: Vec3| -> [f32; 3] {
@@ -40,6 +50,7 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_tris * 3);
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_tris * 3);
     let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
+    let mut group_has_uv: Vec<bool> = vec![false; num_groups];
     if num_groups == 1 {
         group_indices[0].reserve(est_tris * 3);
     }
@@ -59,6 +70,7 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
         let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
         let idxs = &mut group_indices[gid];
         let has_face_uvs = f.uvs.len() == f.verts.len();
+        group_has_uv[gid] |= has_face_uvs;
         let cn = &corner_normals[fi];
 
         for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
@@ -136,6 +148,31 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
         }
         idx_views.push((gid, off, idxs.len() * 4, idxs.len()));
     }
+    // Embedded base-color images (no `target`), one per textured material that has triangles.
+    // (gid -> texture index); images shared by several materials are written once.
+    let mut tex_of_gid: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut image_views: Vec<(usize, usize, String)> = Vec::new(); // (byte_offset, byte_len, mime)
+    {
+        let mut by_ptr: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for &(gid, ..) in &idx_views {
+            let Some(mat) = mesh.materials.get(gid) else { continue };
+            if !material_writes_texture(mat, group_has_uv[gid]) {
+                continue;
+            }
+            let tex = mat.texture.as_ref().unwrap();
+            let ptr = std::sync::Arc::as_ptr(&tex.data) as usize;
+            let ti = *by_ptr.entry(ptr).or_insert_with(|| {
+                while bin.len() % 4 != 0 {
+                    bin.push(0);
+                }
+                let off = bin.len();
+                bin.extend_from_slice(&tex.data);
+                image_views.push((off, tex.data.len(), tex.mime.clone()));
+                image_views.len() - 1
+            });
+            tex_of_gid.insert(gid, ti);
+        }
+    }
     while bin.len() % 4 != 0 {
         bin.push(0);
     }
@@ -182,6 +219,27 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
         }
     }
 
+    let image_bv_base = 3 + idx_views.len();
+    for (off, len, _) in &image_views {
+        bviews_json.push_str(&format!(r#",{{"buffer":0,"byteOffset":{},"byteLength":{}}}"#, off, len));
+    }
+    let tex_json = if image_views.is_empty() {
+        String::new()
+    } else {
+        let images: Vec<String> = image_views
+            .iter()
+            .enumerate()
+            .map(|(k, (_, _, mime))| format!(r#"{{"bufferView":{},"mimeType":"{}"}}"#, image_bv_base + k, mime))
+            .collect();
+        let textures: Vec<String> = (0..image_views.len()).map(|k| format!(r#"{{"sampler":0,"source":{}}}"#, k)).collect();
+        format!(
+            r#","images":[{}],"samplers":[{}],"textures":[{}]"#,
+            images.join(","),
+            TEXTURE_SAMPLER_JSON,
+            textures.join(",")
+        )
+    };
+
     let mats_json = if has_mats {
         let mut s = String::from(r#","materials":["#);
         for (i, mat) in mesh.materials.iter().enumerate() {
@@ -189,11 +247,16 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
                 s.push(',');
             }
             let escaped = mat.name.replace('\\', "\\\\").replace('"', "\\\"");
+            let base_tex = match tex_of_gid.get(&i) {
+                Some(ti) => format!(r#","baseColorTexture":{{"index":{}}}"#, ti),
+                None => String::new(),
+            };
             s.push_str(&format!(
-                r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
+                r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}{}}}}}"#,
                 escaped,
                 mat.color[0], mat.color[1], mat.color[2], mat.color[3],
-                mat.metallic, mat.roughness
+                mat.metallic, mat.roughness,
+                base_tex
             ));
         }
         s.push(']');
@@ -204,13 +267,14 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
 
     let yup_flag = if yup { "true" } else { "false" };
     let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
+        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]{}}}"#,
         yup_flag,
         prims_json,
         mats_json,
         bin.len(),
         bviews_json,
         accs_json,
+        tex_json,
     )
     .into_bytes();
     while json_bytes.len() % 4 != 0 {
@@ -255,6 +319,9 @@ pub fn write_scene_glb_bytes(
     let mut mat_dedup: HashMap<String, usize> = HashMap::new();
     let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
     let mut mesh_ptr_map: HashMap<usize, usize> = HashMap::new();
+    let mut gltf_images: Vec<serde_json::Value> = Vec::new();
+    let mut gltf_textures: Vec<serde_json::Value> = Vec::new();
+    let mut image_map: HashMap<usize, usize> = HashMap::new(); // Arc<image bytes> ptr -> texture index
     let mut gltf_nodes: Vec<serde_json::Value> = Vec::new();
 
     for &(node_name, arc_mesh, trans) in nodes {
@@ -270,6 +337,7 @@ pub fn write_scene_glb_bytes(
             let mut normals: Vec<[f32; 3]> = Vec::new();
             let mut uvs: Vec<[f32; 2]> = Vec::new();
             let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
+            let mut group_has_uv: Vec<bool> = vec![false; num_groups];
             let mut bmin = [f32::INFINITY; 3];
             let mut bmax = [f32::NEG_INFINITY; 3];
 
@@ -277,6 +345,7 @@ pub fn write_scene_glb_bytes(
                 let raw_n = mesh.face_normal(fi);
                 let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
                 let has_uvs = f.uvs.len() == f.verts.len();
+                group_has_uv[gid] |= has_uvs;
                 let cn = &corner_normals[fi];
                 for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
                     for ci in [ca, cb, cc] {
@@ -339,17 +408,38 @@ pub fn write_scene_glb_bytes(
                 });
                 if has_mats {
                     let mat = &mesh.materials[gid];
-                    let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
+                    // Embedded base-color image (written once per distinct image buffer).
+                    let tex_idx: Option<usize> = match &mat.texture {
+                        Some(tex) if material_writes_texture(mat, group_has_uv[gid]) => {
+                            let tptr = std::sync::Arc::as_ptr(&tex.data) as usize;
+                            Some(*image_map.entry(tptr).or_insert_with(|| {
+                                while bin.len() % 4 != 0 { bin.push(0); }
+                                let off = bin.len();
+                                bin.extend_from_slice(&tex.data);
+                                let bv = bviews.len();
+                                bviews.push(serde_json::json!({"buffer":0,"byteOffset":off,"byteLength":tex.data.len()}));
+                                gltf_images.push(serde_json::json!({"bufferView":bv,"mimeType":tex.mime}));
+                                gltf_textures.push(serde_json::json!({"sampler":0,"source":gltf_images.len() - 1}));
+                                gltf_textures.len() - 1
+                            }))
+                        }
+                        _ => None,
+                    };
+                    let key = format!("{}:{:?}:{}:{}:{:?}", mat.name, mat.color, mat.metallic, mat.roughness, tex_idx);
                     let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                         let idx = gltf_materials.len();
-                        gltf_materials.push(serde_json::json!({
+                        let mut m = serde_json::json!({
                             "name": mat.name,
                             "pbrMetallicRoughness": {
                                 "baseColorFactor": mat.color,
                                 "metallicFactor": mat.metallic,
                                 "roughnessFactor": mat.roughness
                             }
-                        }));
+                        });
+                        if let Some(ti) = tex_idx {
+                            m["pbrMetallicRoughness"]["baseColorTexture"] = serde_json::json!({"index": ti});
+                        }
+                        gltf_materials.push(m);
                         idx
                     });
                     prim["material"] = serde_json::json!(mslot);
@@ -388,6 +478,11 @@ pub fn write_scene_glb_bytes(
     });
     if !gltf_materials.is_empty() {
         root["materials"] = serde_json::json!(gltf_materials);
+    }
+    if !gltf_images.is_empty() {
+        root["images"] = serde_json::json!(gltf_images);
+        root["samplers"] = serde_json::json!([{"magFilter":9729,"minFilter":9987,"wrapS":10497,"wrapT":10497}]);
+        root["textures"] = serde_json::json!(gltf_textures);
     }
 
     let mut json_bytes = root.to_string().into_bytes();

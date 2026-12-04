@@ -117,19 +117,24 @@ impl Scene {
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk,
     /// with an optional explicit `yup` override for `.glb` imports.
     pub fn load_asset_mesh_with_opts(&self, path_or_key: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
+        self.load_asset_mesh_with_warnings(path_or_key, yup).map(|(m, _)| m)
+    }
+
+    /// Like [`Scene::load_asset_mesh_with_opts`], also returning import warnings (e.g. a skipped texture).
+    pub fn load_asset_mesh_with_warnings(&self, path_or_key: &str, yup: Option<bool>) -> Result<(PolyMesh, Vec<String>), String> {
         if let Some(bytes) = self.assets.get(path_or_key) {
             let ext = Path::new(path_or_key)
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("glb");
-            return crate::import::import_mesh_bytes_with_opts(bytes, ext, yup);
+            return crate::import::import_mesh_bytes_with_warnings(bytes, ext, yup);
         }
         if !self.allow_fs_import {
             return Err(format!(
                 "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
             ));
         }
-        crate::import::import_mesh_with_opts(Path::new(path_or_key), yup)
+        crate::import::import_mesh_with_warnings(Path::new(path_or_key), yup)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.

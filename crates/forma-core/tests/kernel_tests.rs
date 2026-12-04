@@ -293,6 +293,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
             color: [0.72, 0.76, 0.82, 1.0],
             metallic: 0.9,
             roughness: 0.25,
+            texture: None,
         },
         None,
     );
