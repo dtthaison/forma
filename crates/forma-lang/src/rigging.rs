@@ -9,7 +9,7 @@ use forma_core::{PolyMesh, Scene};
 use std::path::Path;
 
 /// Names accepted by `anim(..)`.
-pub const ANIM_KINDS: &[&str] = &["idle", "walk", "wing_flap", "tail_sway", "look_around", "jump", "all"];
+pub const ANIM_KINDS: &[&str] = &["idle", "walk", "wing_flap", "tail_sway", "look_around", "jump", "ear_wiggle", "all"];
 /// Names accepted by `rig(..)`.
 pub const RIG_KINDS: &[&str] = &["dragon", "biped", "quadruped", "custom"];
 
@@ -73,6 +73,7 @@ mod imp {
                     "tail_sway" => vec![Clip::tail_sway(&self.skeleton, &opt)],
                     "look_around" => vec![Clip::look_around(&self.skeleton, &opt)],
                     "jump" => vec![Clip::jump(&self.skeleton, &opt)],
+                    "ear_wiggle" => vec![Clip::ear_wiggle(&self.skeleton, &opt)],
                     other => return Err(format!("line {}: unknown anim '{other}'", a.line)),
                 };
                 let mut made: Vec<Clip> = made.into_iter().filter(|c| !c.tracks.is_empty()).collect();

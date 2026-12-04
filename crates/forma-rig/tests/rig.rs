@@ -375,6 +375,153 @@ fn animations_move_the_right_parts() {
     assert!((p.verts[snout].x - r.mesh.verts[snout].x).abs() > 0.05, "head did not turn");
 }
 
+// ------------------------------------------------------------------ ear fins
+
+/// The biped preset plus ear fins: ear_1 on the head, ear_2 on ear_1, fins pointing out, back and up.
+fn eared() -> Skeleton {
+    let mut sk = biped().skel.clone();
+    let head = sk.index_of("head").unwrap();
+    let h = sk.bones[head].head;
+    for (sf, s) in [(".L", 1.0), (".R", -1.0)] {
+        let a = h + Vec3::new(0.05 * s, 0.0, 0.05);
+        let b = a + Vec3::new(0.10 * s, 0.07, 0.07);
+        let c = b + Vec3::new(0.10 * s, 0.07, 0.07);
+        let e1 = sk.add_bone(&format!("ear_1{sf}"), a, b, Some(head)).unwrap();
+        sk.add_bone(&format!("ear_2{sf}"), b, c, Some(e1)).unwrap();
+    }
+    sk
+}
+
+/// Height of an ear bone's tip, posed by that clip's ear tracks alone.
+fn ear_tip_z(sk: &Skeleton, clip: &Clip, t: f64, bone: &str) -> f64 {
+    // only the ear rotations: body motion and the root bob are left out
+    let mut pose = clip.sample(sk, t);
+    pose.root_offset = Vec3::ZERO;
+    for (k, b) in sk.bones.iter().enumerate() {
+        if !b.name.starts_with("ear_") {
+            pose.rotations[k] = Quat::IDENTITY;
+        }
+    }
+    let xf = world_transforms(sk, &pose);
+    let i = sk.index_of(bone).unwrap();
+    let b = &sk.bones[i];
+    let (r, pivot) = xf[i];
+    (pivot + r.rotate(b.tail - b.head)).z
+}
+
+fn mirror(q: Quat) -> Quat {
+    Quat::new(q.x, -q.y, -q.z, q.w)
+}
+
+#[test]
+fn ear_clips_exist_only_with_ear_bones() {
+    let opt = AnimOptions::default();
+    for sk in [&biped().skel, &dragon().skel, &quadruped().skel] {
+        let names: Vec<String> = Clip::presets(sk, &opt).into_iter().map(|c| c.name).collect();
+        assert!(!names.contains(&"ear_wiggle".to_string()), "{names:?}");
+        assert!(Clip::ear_wiggle(sk, &opt).tracks.is_empty());
+        for c in Clip::presets(sk, &opt) {
+            assert!(c.tracks.iter().all(|t| !t.bone.starts_with("ear_")), "{} animates ears on a skeleton without them", c.name);
+        }
+    }
+    let sk = eared();
+    let clips = Clip::presets(&sk, &opt);
+    let names: Vec<&str> = clips.iter().map(|c| c.name.as_str()).collect();
+    assert!(names.contains(&"ear_wiggle"), "{names:?}");
+    for want in ["idle", "walk", "look_around", "jump", "ear_wiggle"] {
+        let c = clips.iter().find(|c| c.name == want).unwrap();
+        for b in ["ear_1.L", "ear_2.L", "ear_1.R", "ear_2.R"] {
+            assert!(c.tracks.iter().any(|t| t.bone == b), "{want} has no track for {b}");
+        }
+        assert!(c.is_loopable(), "{want} is not loopable with ears");
+    }
+    assert!((clips.iter().find(|c| c.name == "ear_wiggle").unwrap().duration - 1.2).abs() < 1e-9);
+    // zero amplitude means no ear motion at all
+    let still = Clip::ear_wiggle(&sk, &AnimOptions { amplitude: 0.0, ..opt });
+    assert!(still.tracks.is_empty());
+}
+
+#[test]
+fn ear_clips_leave_other_tracks_unchanged() {
+    // adding ear bones must not change any track of a clip for the bones that were there before
+    let opt = AnimOptions::default();
+    let plain = Clip::presets(&biped().skel, &opt);
+    let with = Clip::presets(&eared(), &opt);
+    for c in &plain {
+        let d = with.iter().find(|x| x.name == c.name).unwrap();
+        for t in &c.tracks {
+            assert_eq!(d.tracks.iter().find(|u| u.bone == t.bone), Some(t), "{}: {} changed", c.name, t.bone);
+        }
+    }
+}
+
+#[test]
+fn ear_tracks_mirror_between_sides() {
+    let sk = eared();
+    let opt = AnimOptions::default();
+    // clips without a left/right phase offset: the right track is the mirror image of the left one
+    for c in [Clip::walk(&sk, &opt), Clip::look_around(&sk, &opt), Clip::jump(&sk, &opt)] {
+        for n in ["ear_1", "ear_2"] {
+            let l = c.tracks.iter().find(|t| t.bone == format!("{n}.L")).unwrap();
+            let r = c.tracks.iter().find(|t| t.bone == format!("{n}.R")).unwrap();
+            assert_eq!(l.keys.len(), r.keys.len());
+            for (a, b) in l.keys.iter().zip(&r.keys) {
+                let m = mirror(a.1);
+                assert!(m.dot(b.1).abs() > 1.0 - 1e-9, "{} {n}: right is not the mirror of left at t={}", c.name, a.0);
+            }
+        }
+    }
+    // clips with an offset: both fin tips still rise and fall by similar amounts
+    for c in [Clip::idle(&sk, &opt), Clip::ear_wiggle(&sk, &opt)] {
+        for n in ["ear_1", "ear_2"] {
+            let range = |sf: &str| {
+                let name = format!("{n}{sf}");
+                let zs: Vec<f64> = (0..=24).map(|i| ear_tip_z(&sk, &c, c.duration * i as f64 / 24.0, &name)).collect();
+                let rest = ear_tip_z(&sk, &Clip::new("rest", 1.0, 30.0), 0.0, &name);
+                (zs.iter().cloned().fold(f64::MIN, f64::max) - rest, rest - zs.iter().cloned().fold(f64::MAX, f64::min))
+            };
+            let (lu, ld) = range(".L");
+            let (ru, rd) = range(".R");
+            assert!(lu > 0.002 && ld > 0.002 && ru > 0.002 && rd > 0.002, "{} {n}: fins hardly move ({lu} {ld} {ru} {rd})", c.name);
+            assert!((lu - ru).abs() < 0.2 * lu.max(ru) && (ld - rd).abs() < 0.2 * ld.max(rd), "{} {n}: sides differ ({lu} {ru} / {ld} {rd})", c.name);
+        }
+    }
+}
+
+#[test]
+fn ear_motion_matches_the_story() {
+    let sk = eared();
+    let opt = AnimOptions::default();
+    let jump = Clip::jump(&sk, &opt);
+    for sf in [".L", ".R"] {
+        let n = format!("ear_1{sf}");
+        let rest = ear_tip_z(&sk, &Clip::new("rest", 1.0, 30.0), 0.0, &n);
+        let air = ear_tip_z(&sk, &jump, 0.45, &n);
+        let spring = ear_tip_z(&sk, &jump, 0.82, &n);
+        let settled = ear_tip_z(&sk, &jump, 0.99, &n);
+        assert!(air < rest - 0.01, "{n}: ear does not fold down on take-off ({air} vs rest {rest})");
+        assert!(spring > rest + 0.01, "{n}: ear does not spring up on landing ({spring} vs rest {rest})");
+        assert!(spring > settled && (settled - rest).abs() < 0.01, "{n}: no overshoot / not settled");
+    }
+    // look_around: ears perk at the sweep (head turning fast, phase 0) and relax at the turn ends (0.25)
+    let look = Clip::look_around(&sk, &opt);
+    let n = "ear_1.L";
+    // bring the head's own motion out of it by reading the ear's local rotation angle
+    let ang = |t: f64| {
+        let q = look.sample(&sk, t).rotations[sk.index_of(n).unwrap()];
+        2.0 * q.w.clamp(-1.0, 1.0).acos()
+    };
+    assert!(ang(0.0) > ang(1.0) + 0.05 && ang(1.0) < 0.02, "ears do not relax at the ends of the head sweep: {} vs {}", ang(0.0), ang(1.0));
+    // idle flutter is a few degrees only
+    let idle = Clip::idle(&sk, &opt);
+    for t in idle.tracks.iter().filter(|t| t.bone.starts_with("ear_")) {
+        for k in &t.keys {
+            let deg: f64 = (2.0 * k.1.w.clamp(-1.0, 1.0).acos()).to_degrees();
+            assert!(deg < 12.0, "{}: idle flutter of {deg} degrees is too big", t.bone);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ glTF
 
 fn export(r: &Rigged, yup: bool) -> Vec<u8> {

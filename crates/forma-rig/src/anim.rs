@@ -96,7 +96,7 @@ impl Clip {
         pose
     }
 
-    /// Procedural presets: idle, tail_sway, wing_flap, walk, look_around, jump. Clips that would have
+    /// Procedural presets: idle, tail_sway, wing_flap, walk, look_around, jump, ear_wiggle. Clips that would have
     /// no tracks for this skeleton (e.g. wing_flap on a biped) are left out.
     pub fn presets(skel: &Skeleton, opt: &AnimOptions) -> Vec<Clip> {
         [
@@ -106,6 +106,7 @@ impl Clip {
             Self::walk(skel, opt),
             Self::look_around(skel, opt),
             Self::jump(skel, opt),
+            Self::ear_wiggle(skel, opt),
         ]
         .into_iter()
         .filter(|c| !c.tracks.is_empty())
@@ -256,6 +257,29 @@ impl<'a> Gen<'a> {
         self.clip.tracks.push(Track { bone: name.to_string(), keys });
     }
 
+    /// Add a track for an ear/fin bone. `f` maps loop phase to `(lift, forward, twist)` in degrees:
+    /// positive `lift` raises the fin tip, positive `forward` swings it towards the face (-Y), and
+    /// `twist` rolls it about its own length. The axes come from the bone's rest direction, so the
+    /// same numbers mean the same thing on both sides. Missing bones are skipped.
+    fn ear(&mut self, name: &str, f: impl Fn(f64) -> (f64, f64, f64)) {
+        let Some(i) = self.skel.index_of(name) else {
+            return;
+        };
+        let b = &self.skel.bones[i];
+        let d = (b.tail - b.head).normalized();
+        let up_axis = d.cross(Vec3::Z).normalized();
+        let fwd_axis = d.cross(-Vec3::Y).normalized();
+        if up_axis.len_sq() < 0.5 {
+            return;
+        }
+        self.bone(name, move |p| {
+            let (lift, fwd, twist) = f(p);
+            Quat::from_axis_angle(up_axis, lift.to_radians())
+                * Quat::from_axis_angle(fwd_axis, fwd.to_radians())
+                * Quat::from_axis_angle(d, twist.to_radians())
+        });
+    }
+
     fn root(&mut self, f: impl Fn(f64) -> Vec3) {
         if self.skel.is_empty() {
             return;
@@ -345,6 +369,11 @@ impl Clip {
             g.bone(&format!("wing_1{sf}"), move |p| roll(-s * 2.5 * a * sn(p, 1.0, 0.9)));
             g.bone(&format!("upper_arm{sf}"), move |p| pitch(arm_k * 1.5 * a * sn(p, 1.0, 0.8)) * roll(-s * arm_k * a * sn(p, 1.0, 0.2)));
         }
+        // ear fins: a soft flutter, the outer fin lagging the inner one, the right side a little behind
+        for (sf, off) in [(".L", 0.0), (".R", 0.45)] {
+            g.ear(&format!("ear_1{sf}"), move |p| (3.0 * a * sn(p, 1.0, off) + 0.8 * a * sn(p, 2.0, 0.5 + off), 1.5 * a * sn(p, 1.0, 0.4 + off), 0.0));
+            g.ear(&format!("ear_2{sf}"), move |p| (5.0 * a * sn(p, 1.0, 1.0 + off) + 1.5 * a * sn(p, 2.0, 1.4 + off), 2.5 * a * sn(p, 1.0, 1.4 + off), 2.0 * a * sn(p, 1.0, 0.6 + off)));
+        }
         let z = 0.004 * g.hs * a;
         g.root(move |p| Vec3::new(0.0, 0.0, z * sn(p, 1.0, 0.0)));
         g.finish()
@@ -390,6 +419,22 @@ impl Clip {
         g.finish()
     }
 
+    /// A lively double flick of both ear fins, the outer fin lagging the inner one, 1.2 s loop.
+    /// Empty (and left out of the presets) for skeletons without `ear_1.*` bones.
+    pub fn ear_wiggle(skel: &Skeleton, opt: &AnimOptions) -> Clip {
+        let mut g = Gen::new(skel, "ear_wiggle", 1.2, opt);
+        let a = g.amp;
+        for (sf, off) in [(".L", 0.0), (".R", 0.3)] {
+            g.ear(&format!("ear_1{sf}"), move |p| {
+                (12.0 * a * sn(p, 2.0, off) + 4.0 * a * sn(p, 4.0, 0.5 + off), 7.0 * a * sn(p, 2.0, 0.9 + off), 5.0 * a * sn(p, 2.0, 0.3 + off))
+            });
+            g.ear(&format!("ear_2{sf}"), move |p| {
+                (20.0 * a * sn(p, 2.0, 1.2 + off) + 6.0 * a * sn(p, 4.0, 1.7 + off), 10.0 * a * sn(p, 2.0, 2.0 + off), 8.0 * a * sn(p, 2.0, 0.9 + off))
+            });
+        }
+        g.finish()
+    }
+
     /// Walk cycle, 1 s: leg swing with knee flex, counter-swinging arms, hip/chest twist, root bob.
     pub fn walk(skel: &Skeleton, opt: &AnimOptions) -> Clip {
         let mut g = Gen::new(skel, "walk", 1.0, opt);
@@ -430,6 +475,11 @@ impl Clip {
             let k = i as f64 + 1.0;
             g.bone(&name, move |p| yaw(a * (3.0 + k) * sn(p, 1.0, 0.5 * k)));
         }
+        // ear fins bounce a beat behind the body bob, twice per cycle (once per step)
+        for sf in [".L", ".R"] {
+            g.ear(&format!("ear_1{sf}"), move |p| (4.0 * a * sn(p, 2.0, 0.9), 2.0 * a * sn(p, 2.0, 1.3), 0.0));
+            g.ear(&format!("ear_2{sf}"), move |p| (7.0 * a * sn(p, 2.0, 1.7), 3.5 * a * sn(p, 2.0, 2.1), 0.0));
+        }
         let quad = is_quadruped(skel);
         let (bob, sway) = ((if quad { 0.008 } else { 0.012 }) * g.hs * a, 0.008 * g.hs * a);
         g.root(move |p| Vec3::new(sway * sn(p, 1.0, 0.0), 0.0, bob * (2.0 * TAU * p).cos()));
@@ -448,6 +498,17 @@ impl Clip {
             let k = i as f64 + 1.0;
             g.bone(&name, move |p| yaw(-a * (1.5 + 0.5 * k) * sn(p, 1.0, 0.5 * k + 0.5)));
         }
+        // ears perk while the head is swinging (turn speed, squared) and relax when it pauses at the
+        // ends of the sweep; the outer fin follows a little later
+        let perk = |p: f64| {
+            let q = p.rem_euclid(1.0);
+            let v = (0.8 * (TAU * q).cos() + 0.6 * (3.0 * TAU * q).cos()) / 1.4;
+            v * v
+        };
+        for sf in [".L", ".R"] {
+            g.ear(&format!("ear_1{sf}"), move |p| (14.0 * a * perk(p), 9.0 * a * perk(p), 0.0));
+            g.ear(&format!("ear_2{sf}"), move |p| (20.0 * a * perk(p - 0.03), 12.0 * a * perk(p - 0.03), 0.0));
+        }
         g.finish()
     }
 
@@ -463,6 +524,9 @@ impl Clip {
         const HEAD: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -8.0), (0.35, -10.0), (0.55, 0.0), (0.75, 2.0), (0.85, -5.0), (1.0, 0.0)];
         const TAIL: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -5.0), (0.35, 15.0), (0.55, 10.0), (0.75, 5.0), (0.85, -5.0), (1.0, 0.0)];
         const WING: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -10.0), (0.35, 40.0), (0.55, -30.0), (0.75, 20.0), (0.85, 0.0), (1.0, 0.0)];
+        // ears: fold back and down on take-off, hang through the air, spring up on landing with overshoot
+        const EAR_LIFT: [(f64, f64); 8] = [(0.0, 0.0), (0.2, -5.0), (0.35, -35.0), (0.55, -30.0), (0.72, -22.0), (0.82, 22.0), (0.92, -5.0), (1.0, 0.0)];
+        const EAR_FWD: [(f64, f64); 8] = [(0.0, 0.0), (0.2, 0.0), (0.35, -15.0), (0.55, -12.0), (0.72, -8.0), (0.82, 10.0), (0.92, -2.0), (1.0, 0.0)];
         const RISE: [(f64, f64); 7] = [(0.0, 0.0), (0.2, -0.07), (0.35, 0.0), (0.55, 0.25), (0.75, 0.0), (0.85, -0.05), (1.0, 0.0)];
 
         let quad = is_quadruped(skel);
@@ -486,6 +550,11 @@ impl Clip {
             g.bone(&format!("wing_root{sf}"), move |p| roll(-s * a * keyed(&WING, p)));
             g.bone(&format!("wing_1{sf}"), move |p| roll(-s * a * 0.7 * keyed(&WING, (p - 0.03).max(0.0))));
             g.bone(&format!("wing_2{sf}"), move |p| roll(-s * a * 0.5 * keyed(&WING, (p - 0.06).max(0.0))));
+        }
+        let ear_lag = |p: f64| p - 0.04 * (std::f64::consts::PI * p).sin();
+        for sf in [".L", ".R"] {
+            g.ear(&format!("ear_1{sf}"), |p| (a * keyed(&EAR_LIFT, p), a * keyed(&EAR_FWD, p), 0.0));
+            g.ear(&format!("ear_2{sf}"), |p| (1.3 * a * keyed(&EAR_LIFT, ear_lag(p)), 1.3 * a * keyed(&EAR_FWD, ear_lag(p)), 0.0));
         }
         g.bone("hips", |p| pitch(-0.5 * a * keyed(&SPINE, p)));
         g.bone("spine_1", |p| pitch(0.6 * a * keyed(&SPINE, p)));
