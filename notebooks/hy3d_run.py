@@ -15,6 +15,8 @@ ap.add_argument('--steps', type=int, default=50)
 ap.add_argument('--faces', type=int, default=60000)
 ap.add_argument('--seed', type=int, default=12345)
 ap.add_argument('--no-texture', action='store_true')
+ap.add_argument('--shape-only', action='store_true', help='stop after shape.glb (then run --texture-only)')
+ap.add_argument('--texture-only', action='store_true', help='paint OUT/shape.glb from a fresh process')
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 for f in ('done', 'failed'):
@@ -24,6 +26,21 @@ for f in ('done', 'failed'):
 
 def log(*m):
     print(time.strftime('%H:%M:%S'), *m, flush=True)
+
+
+def paint_mesh(a, mesh, images, order):
+    import gc, torch
+    from hy3dgen.texgen import Hunyuan3DPaintPipeline
+    gc.collect(); torch.cuda.empty_cache()
+    log('loading paint model')
+    paint = Hunyuan3DPaintPipeline.from_pretrained('tencent/Hunyuan3D-2',
+                                                   subfolder='hunyuan3d-paint-v2-0-turbo')
+    if torch.cuda.get_device_properties(0).total_memory < 20e9:
+        paint.enable_model_cpu_offload()
+    t = time.time()
+    textured = paint(mesh, image=[images[v] for v in order if v in images])
+    textured.export(os.path.join(a.out, 'textured.glb'))
+    log(f'texture done in {time.time() - t:.0f}s')
 
 
 try:
@@ -48,6 +65,18 @@ try:
     assert 'front' in images, 'front.png is required'
     log('views', list(images))
 
+    shape_path = os.path.join(a.out, 'shape.glb')
+    if a.texture_only:
+        # Separate process for painting: on a 12 GB Colab the paint models were OOM-killed (-9) when loaded
+        # in the same process right after the shape model (2026-12-04).
+        import trimesh
+        mesh = trimesh.load(shape_path, force='mesh')
+        log(f'texture only: loaded {shape_path} ({len(mesh.faces)} faces)')
+        paint_mesh(a, mesh, images, order)
+        open(os.path.join(a.out, 'done'), 'w').write('ok')
+        log('DONE')
+        sys.exit(0)
+
     from hy3dgen.shapegen import (Hunyuan3DDiTFlowMatchingPipeline, FloaterRemover,
                                   DegenerateFaceRemover, FaceReducer)
     log('loading shape model')
@@ -64,17 +93,11 @@ try:
     del shape
     torch.cuda.empty_cache()
 
-    if not a.no_texture:
-        from hy3dgen.texgen import Hunyuan3DPaintPipeline
-        log('loading paint model')
-        paint = Hunyuan3DPaintPipeline.from_pretrained('tencent/Hunyuan3D-2',
-                                                       subfolder='hunyuan3d-paint-v2-0-turbo')
-        if torch.cuda.get_device_properties(0).total_memory < 20e9:
-            paint.enable_model_cpu_offload()
-        t = time.time()
-        textured = paint(mesh, image=[images[v] for v in order if v in images])
-        textured.export(os.path.join(a.out, 'textured.glb'))
-        log(f'texture done in {time.time() - t:.0f}s')
+    if a.no_texture or a.shape_only:
+        open(os.path.join(a.out, 'done'), 'w').write('ok')
+        log('DONE (shape only; paint with --texture-only)')
+        sys.exit(0)
+    paint_mesh(a, mesh, images, order)
     open(os.path.join(a.out, 'done'), 'w').write('ok')
     log('DONE')
 except Exception:
