@@ -15,6 +15,7 @@ ap.add_argument('--steps', type=int, default=50)
 ap.add_argument('--faces', type=int, default=60000)
 ap.add_argument('--seed', type=int, default=12345)
 ap.add_argument('--no-texture', action='store_true')
+ap.add_argument('--delight', action='store_true', help='run the light/shadow remover (for photos; needs more RAM)')
 ap.add_argument('--shape-only', action='store_true', help='stop after shape.glb (then run --texture-only)')
 ap.add_argument('--texture-only', action='store_true', help='paint OUT/shape.glb from a fresh process')
 a = ap.parse_args()
@@ -30,7 +31,31 @@ def log(*m):
 
 def paint_mesh(a, mesh, images, order):
     import gc, torch
+    import hy3dgen.texgen.pipelines as tp
     from hy3dgen.texgen import Hunyuan3DPaintPipeline
+    if not a.delight:
+        # The delight model removes baked light/shadow from photos. Drawn character art is flat-lit already, and
+        # loading it next to the multiview model was OOM-killed on a 12 GB Colab: skip it, keep its pre-processing.
+        from PIL import Image as _I
+
+        class _NoDelight:
+            class pipeline:
+                @staticmethod
+                def enable_model_cpu_offload(*_, **__):
+                    pass
+
+            def __init__(self, *_, **__):
+                pass
+
+            def __call__(self, image):
+                image = image.resize((512, 512))
+                if image.mode == 'RGBA':
+                    bg = _I.new('RGBA', image.size, (255, 255, 255, 255))
+                    image = _I.alpha_composite(bg, image)
+                return image.convert('RGB')
+
+        tp.Light_Shadow_Remover = _NoDelight
+        log('delight model skipped (pass --delight for photos)')
     gc.collect(); torch.cuda.empty_cache()
     log('loading paint model')
     paint = Hunyuan3DPaintPipeline.from_pretrained('tencent/Hunyuan3D-2',
